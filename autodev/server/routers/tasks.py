@@ -455,7 +455,7 @@ def _resolve_task_lf_run_id(eng: Engine, task_id: str, task: Any, runs: list[dic
 
 
 @router.get("/vernal-api/tasks/{task_id}/stream")
-async def api_task_stream(task_id: str, request: Request) -> dict[str, Any]:
+async def api_task_stream(task_id: str, request: Request, after: int = Query(default=0, ge=0)) -> dict[str, Any]:
     """返回任务按 SOP 节点分组的思考链、工具调用与终端输出实时流。"""
     ctx = get_ctx(request)
     slot = ctx.active_slot(request)
@@ -478,16 +478,30 @@ async def api_task_stream(task_id: str, request: Request) -> dict[str, Any]:
         try:
             lf_run, raw_logs = await asyncio.gather(
                 asyncio.wait_for(client.get_run(lf_run_id), timeout=4.0),
-                asyncio.wait_for(client.get_run_logs(lf_run_id), timeout=4.0),
+                asyncio.wait_for(client.get_run_logs(lf_run_id, after=after if after > 0 else None, limit=200), timeout=4.0),
             )
             nodes = _parse_loopforge_node_streams(lf_run if isinstance(lf_run, dict) else {}, raw_logs)
+            for node in nodes:
+                native = ((lf_run or {}).get("nodes") or {}).get(node["id"], {}) if isinstance(lf_run, dict) else {}
+                node["attempt"] = native.get("attempt")
+                node["rework_count"] = native.get("reworkCount")
+            items = [item for node in nodes for item in node["items"]]
+            next_after = max(
+                [after]
+                + [int(item.get("sequence") or 0) for item in items]
+                + ([int(item.get("sequence") or 0) for item in raw_logs.get("logs", [])] if isinstance(raw_logs, dict) else [])
+            )
             return {
                 "task_id": task_id,
                 "source": "loopforge",
                 "run_id": lf_run_id,
                 "run_status": str((lf_run or {}).get("status") or ""),
+                "timing": (lf_run or {}).get("timing") or {} if isinstance(lf_run, dict) else {},
                 "tool_calls_count": int((lf_run or {}).get("toolCalls") or 0),
                 "nodes": nodes,
+                "after": next_after,
+                "has_more": bool(raw_logs.get("hasMore")) if isinstance(raw_logs, dict) else False,
+                "connection": "online",
                 "fallback_events": eng.db.events_after(0, limit=100, task_id=task_id)[-40:],
             }
         except Exception as exc:
@@ -498,6 +512,9 @@ async def api_task_stream(task_id: str, request: Request) -> dict[str, Any]:
                 "run_status": "",
                 "tool_calls_count": 0,
                 "error": str(exc),
+                "connection": "unavailable",
+                "after": after,
+                "has_more": False,
                 "nodes": [],
                 "fallback_events": eng.db.events_after(0, limit=100, task_id=task_id)[-40:],
             }

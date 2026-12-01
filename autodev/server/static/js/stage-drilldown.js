@@ -1,723 +1,970 @@
-import { $, ROLE_NAMES, api, esc, toast } from "./api.js";
+import { $, actorName, api, esc, getActiveProjectId, projectQuerySuffix, toast } from "./api.js";
+import {
+  DISPLAY_STATES,
+  POOL_LABELS,
+  fmtDurationSec,
+  isTerminalRunStatus,
+  mergeStreamItems,
+  pollIntervalMs,
+  renderDisplayStateBadge,
+  renderExecutionStreamHtml,
+  renderStreamItemHtml,
+  resolveDisplayState,
+} from "./execution-stream.js";
+import { mountMissionExecution, pollMissionExecution } from "./mission-execution.js";
+import {
+  bindOptionCardClicks,
+  codepointLength,
+  renderPreflightChecksHtml,
+  renderQualityReviewHtml,
+  renderQuestionCardHtml,
+  renderWorkPackageBentoHtml,
+} from "./missions.js";
+import { computeFiveStepStatuses, describeGateState, renderFiveStepSpine } from "./pipeline.js";
 
-const PROJECT_STATUS_CN = {
-  CREATED: "已创建",
-  INGESTED: "已摄入需求",
-  SPECIFIED: "规格已定义",
-  PLANNED: "蓝图待批准",
-  APPROVED: "蓝图已批 · 待启动",
-  RUNNING: "自动研发中",
-  STALLED: "存在异常待处理",
-  COMPLETED: "全部交付完成",
+export { renderStreamItemHtml };
+
+const MILESTONE_STATUS_CN = {
+  PENDING: "进行中",
+  INTEGRATING: "集成验证中",
+  AWAITING_MERGE: "待验收交付",
+  MERGED: "已交付",
+  FAILED: "集成失败",
+};
+
+const FALLBACK_EVENT_TITLES = {
+  "agent.message": "智能体进展",
+  "agent.command": "执行命令",
+  "agent.file": "文件变更",
+  "agent.warning": "运行提醒",
+  "task.started": "任务启动",
+  "task.completed": "任务完成",
+  "task.approved": "任务通过",
+  "task.failed": "任务失败",
+  "task.fused": "任务异常挂起",
 };
 
 const TASK_STATUS_CN = {
   BLOCKED: "等待前置",
-  READY: "就绪待派发",
+  READY: "就绪排队",
   IN_PROGRESS: "编码执行中",
-  VERIFYING: "自动化验证中",
+  VERIFYING: "自动验证中",
   REVIEWING: "独立审查中",
   AWAITING_HUMAN_REVIEW: "待人工审查",
   APPROVED: "已通过",
   MERGED: "已合入",
-  FUSED: "异常熔断",
+  FUSED: "执行异常",
   CANCELLED: "已取消",
 };
 
-const POOL_LABELS = {
-  local_runner: "本机 Runner",
-  public_docker: "公用 Docker 沙箱",
-  auto: "智能自动",
-};
-
-const NODE_STATUS_ICON = {
-  succeeded: "✓",
-  running: "●",
-  waiting: "●",
-  waiting_approval: "⏸",
-  failed: "✕",
-  cancelled: "✕",
-  skipped: "–",
-  pending: "○",
-};
-
-const NODE_STATUS_CN = {
-  succeeded: "已完成",
-  running: "执行中",
-  waiting: "等待中",
-  waiting_approval: "待签字",
-  failed: "失败",
-  cancelled: "已取消",
-  skipped: "已跳过",
-  pending: "待执行",
-};
-
-const SPEAKER_CN = {
-  pm: "产品经理 · PM",
-  architect: "契约与架构师",
-  qa_lead: "QA 质量总监",
-  director: "研发总监裁决",
-  human: "负责人意见",
-};
-
 const dd = {
+  projectId: "",
   processData: null,
-  selectedStageId: null,
-  userPinnedStage: false,
-  expandedTasks: new Set(),
-  userToggledTasks: new Set(),
-  expandedNodes: new Set(),
-  userToggledNodes: new Set(),
-  showPlatformNodes: new Set(),
-  streamCache: new Map(), // taskId -> { data, fetchedAt, loading, sig }
-  extraCache: { slices: null, council: null, plan: null, loadingStage: "" },
+  specData: null,
+  specFetchedAt: 0,
+  specLoading: false,
+  selectedStepId: null,
+  userPinnedStep: false,
+  selectedFeatureId: "",
+  creatingMission: false,
+  goalDraft: "",
+  editingBrief: false,
+  answerDrafts: new Map(),
+  prereqDrafts: new Map(),
+  preflightEvidence: null,
+  focusedTaskId: "",
+  userPickedTask: false,
+  taskStreamExpanded: new Set(),
+  streamCache: new Map(), // taskId -> { data, items, after, runId, fetchedAt, nextPollAt, loading, error }
+  planDoc: null,
+  planLoading: false,
   lastState: null,
   lastLive: null,
   opts: {},
 };
 
-function fmtDurationSec(sec) {
-  if (sec === null || sec === undefined || Number.isNaN(Number(sec))) return "";
-  const total = Math.max(0, Math.floor(Number(sec)));
-  const h = Math.floor(total / 3600);
-  const m = Math.floor((total % 3600) / 60);
-  const s = total % 60;
-  if (h > 0) return `${h}h ${m}m`;
-  if (m > 0) return `${m}m ${s}s`;
-  return `${s}s`;
-}
-
-function fmtTimeShort(iso) {
-  if (!iso) return "";
-  const date = new Date(iso);
-  return Number.isFinite(date.getTime()) ? date.toLocaleTimeString("zh-CN", { hourCycle: "h23" }) : "";
-}
-
-function formatRichInline(text) {
-  const escaped = esc(text || "");
-  return escaped.replace(/`([^`\n]+)`/g, "<code>$1</code>");
-}
-
-function resolveDefaultStage(state, processData) {
-  const stages = (processData?.stages || []).filter((s) => s.enabled !== false);
-  const byId = new Map(stages.map((s) => [s.id, s]));
-  const tasks = state?.tasks || [];
-
-  const waiting = stages.find((s) => s.status === "WAITING_GATE");
-  if (waiting) return waiting.id;
-
-  const hasActiveTask = tasks.some((t) => ["IN_PROGRESS", "VERIFYING", "REVIEWING", "FUSED"].includes(t.status));
-  if (hasActiveTask && byId.has("implementation")) return "implementation";
-
-  const hasHumanReview = tasks.some((t) => t.status === "AWAITING_HUMAN_REVIEW");
-  if (hasHumanReview && byId.has("code_review")) return "code_review";
-
-  if ((state?.status === "COMPLETED" || (state?.milestones || []).some((m) => m.status === "AWAITING_MERGE")) && byId.has("integration_delivery")) {
-    return "integration_delivery";
+function currentMission() {
+  const list = dd.specData?.missions || [];
+  if (!list.length) return null;
+  if (dd.creatingMission) return null;
+  if (dd.selectedFeatureId) {
+    const found = list.find((m) => m.feature_id === dd.selectedFeatureId);
+    if (found) return found;
   }
-
-  const inProg = stages.find((s) => s.status === "IN_PROGRESS");
-  if (inProg) return inProg.id;
-
-  if ((state?.planning || state?.status === "PLANNED") && byId.has("architecture")) return "architecture";
-  if ((state?.status === "APPROVED" || state?.status === "RUNNING" || state?.status === "STALLED") && byId.has("implementation")) {
-    return "implementation";
-  }
-  return stages[0]?.id || "implementation";
+  return list[0];
 }
 
-function syncStepperSelection() {
-  const stepper = $("pipeline-stepper");
-  if (!stepper || !dd.selectedStageId) return;
-  stepper.querySelectorAll("[data-pstep-id]").forEach((btn) => {
-    const active = btn.dataset.pstepId === dd.selectedStageId;
-    btn.classList.toggle("is-selected", active);
-    btn.setAttribute("aria-pressed", active ? "true" : "false");
-  });
+function currentFeatureRecord(mission) {
+  if (!mission) return null;
+  return (dd.specData?.features || []).find((f) => f.feature_id === mission.feature_id) || null;
+}
+
+function latestPendingGate(processData, preferredGateIds = []) {
+  const stages = processData?.stages || [];
+  const candidates = [];
+  for (const s of stages) {
+    for (const g of s.gates || []) {
+      const latest = new Map();
+      for (const rec of g.records || []) {
+        const key = `${rec.scope_type}:${rec.scope_id}`;
+        if (!latest.has(key) || latest.get(key).round < rec.round) latest.set(key, rec);
+      }
+      for (const rec of latest.values()) {
+        if (["PENDING", "STALE"].includes(rec.status) || (["PASSED", "WAIVED"].includes(rec.status) && rec.approval_valid === false)) {
+          candidates.push({ stage: s, gate: g, rec });
+        }
+      }
+    }
+  }
+  if (preferredGateIds.length) {
+    const matched = candidates.find((c) => preferredGateIds.includes(c.gate.id));
+    if (matched) return matched;
+  }
+  return candidates[0] || null;
+}
+
+function mapLegacyStageToFiveStep(stageId) {
+  if (["define", "spec", "plan", "build", "deliver"].includes(stageId)) return stageId;
+  if (stageId === "requirements") return "define";
+  if (stageId === "architecture" || stageId === "detailed_design") return "plan";
+  if (stageId === "implementation" || stageId === "testing") return "build";
+  if (stageId === "code_review" || stageId === "integration_delivery") return "deliver";
+  return "define";
+}
+
+function resolveDefaultStep(state, processData, mission) {
+  const statuses = computeFiveStepStatuses(processData, state, mission);
+  if (statuses.deliver === "WAITING" || statuses.deliver === "DONE") return "deliver";
+  if (statuses.build === "ACTIVE" || statuses.build === "FAILED") return "build";
+  if (statuses.plan === "WAITING" || statuses.plan === "ACTIVE") return "plan";
+  if (statuses.spec === "WAITING" || statuses.spec === "FAILED" || statuses.spec === "ACTIVE") return "spec";
+  if (statuses.define === "DONE" && statuses.spec === "DONE" && statuses.plan === "DONE") {
+    return statuses.build === "DONE" ? "deliver" : "build";
+  }
+  return "define";
+}
+
+function ensureSpecData({ force = false } = {}) {
+  const pid = getActiveProjectId();
+  if (dd.specLoading) return;
+  if (!force && dd.specData && Date.now() - dd.specFetchedAt < 3000) return;
+  dd.specLoading = true;
+  api("/vernal-api/specifications")
+    .then((data) => {
+      if (getActiveProjectId() !== pid) return;
+      dd.specData = data;
+      dd.specFetchedAt = Date.now();
+      if (!dd.selectedFeatureId && data?.missions?.length) {
+        dd.selectedFeatureId = data.missions[0].feature_id;
+      }
+      renderCurrent();
+    })
+    .catch(() => {})
+    .finally(() => {
+      dd.specLoading = false;
+    });
+}
+
+function ensurePlanDoc() {
+  const pid = getActiveProjectId();
+  if (dd.planLoading || dd.planDoc !== null) return;
+  dd.planLoading = true;
+  api("/vernal-api/plan")
+    .then((p) => {
+      if (getActiveProjectId() !== pid) return;
+      dd.planDoc = p || {};
+      renderCurrent();
+    })
+    .catch(() => {
+      dd.planDoc = {};
+    })
+    .finally(() => {
+      dd.planLoading = false;
+    });
 }
 
 export function setProcessData(processData) {
   dd.processData = processData;
-  if (!dd.userPinnedStage && dd.lastState) {
-    dd.selectedStageId = resolveDefaultStage(dd.lastState, processData);
+  if (!dd.userPinnedStep && dd.lastState) {
+    dd.selectedStepId = resolveDefaultStep(dd.lastState, processData, currentMission());
   }
-  syncStepperSelection();
-  if (dd.lastState) {
-    renderStageDrilldown(dd.lastState, dd.lastLive, dd.opts);
-  }
+  renderCurrent();
 }
 
 export function selectStage(stageId, { userInitiated = false } = {}) {
   if (!stageId) return;
-  dd.selectedStageId = stageId;
-  if (userInitiated) dd.userPinnedStage = true;
-  syncStepperSelection();
-  if (dd.lastState) {
-    renderStageDrilldown(dd.lastState, dd.lastLive, dd.opts);
-  }
+  dd.selectedStepId = mapLegacyStageToFiveStep(stageId);
+  if (userInitiated) dd.userPinnedStep = true;
+  renderCurrent();
 }
 
 export function resetDrilldownProject() {
-  dd.selectedStageId = null;
-  dd.userPinnedStage = false;
-  dd.expandedTasks.clear();
-  dd.userToggledTasks.clear();
-  dd.expandedNodes.clear();
-  dd.userToggledNodes.clear();
-  dd.showPlatformNodes.clear();
+  dd.projectId = getActiveProjectId();
+  dd.processData = null;
+  dd.specData = null;
+  dd.specFetchedAt = 0;
+  dd.specLoading = false;
+  dd.selectedStepId = null;
+  dd.userPinnedStep = false;
+  dd.selectedFeatureId = "";
+  dd.creatingMission = false;
+  dd.goalDraft = "";
+  dd.editingBrief = false;
+  dd.answerDrafts.clear();
+  dd.prereqDrafts.clear();
+  dd.preflightEvidence = null;
+  dd.focusedTaskId = "";
+  dd.userPickedTask = false;
+  dd.taskStreamExpanded.clear();
   dd.streamCache.clear();
-  dd.extraCache = { slices: null, council: null, plan: null, loadingStage: "" };
+  dd.planDoc = null;
+  dd.planLoading = false;
 }
 
 async function fetchTaskStream(taskId, { force = false, silent = false } = {}) {
-  const prev = dd.streamCache.get(taskId);
-  if (prev?.loading) return;
-  if (!force && prev?.data && Date.now() - prev.fetchedAt < 3200) return;
+  const pid = getActiveProjectId();
+  const prev = dd.streamCache.get(taskId) || { items: [], after: 0, runId: "", nextPollAt: 0 };
+  if (prev.loading) return;
+  if (!force && prev.data && Date.now() < (prev.nextPollAt || 0)) return;
 
-  dd.streamCache.set(taskId, { ...(prev || {}), loading: true });
-  if (!silent && !prev?.data) renderCurrent();
+  dd.streamCache.set(taskId, { ...prev, loading: true });
+  if (!silent && !prev.data) renderCurrent();
 
   try {
-    const data = await api(`/vernal-api/tasks/${encodeURIComponent(taskId)}/stream`);
-    const sig = JSON.stringify((data.nodes || []).map((n) => [n.id, n.status, (n.items || []).length, n.error || ""]));
-    const changed = sig !== prev?.sig || !prev?.data;
-    dd.streamCache.set(taskId, { data, fetchedAt: Date.now(), loading: false, sig });
-
-    // Auto-expand the most informative node once on first stream load
-    const nodes = data.nodes || [];
-    const runningNode = nodes.find((n) => ["running", "waiting", "waiting_approval", "failed"].includes(n.status));
-    const latestWithItems = [...nodes].reverse().find((n) => (n.items || []).some((it) => it.kind !== "system"));
-    const preferred = runningNode || latestWithItems || nodes[0];
-    if (preferred) {
-      const nKey = `${taskId}:${preferred.id}`;
-      if (!dd.userToggledNodes.has(nKey)) {
-        dd.expandedNodes.add(nKey);
-      }
-      // If running node is currently stalled/sparse (e.g. package) while implement has rich thoughts, keep running node open
-    }
-    if (changed) renderCurrent();
-  } catch (err) {
+    const query = new URLSearchParams();
+    if (prev.after > 0) query.set("after", String(prev.after));
+    const qs = query.toString();
+    const data = await api(`/vernal-api/tasks/${encodeURIComponent(taskId)}/stream${qs ? `?${qs}` : ""}`);
+    if (getActiveProjectId() !== pid) return;
+    const runChanged = prev.runId && data.run_id && prev.runId !== data.run_id;
+    const baseItems = runChanged ? [] : prev.items || [];
+    const items = mergeStreamItems(baseItems, data.nodes || []);
+    const nextAfter = Number.isFinite(data.after) ? data.after : Math.max(prev.after || 0, ...items.map((i) => i.sequence || 0));
+    const terminal = isTerminalRunStatus(data.run_status);
     dd.streamCache.set(taskId, {
-      ...(prev || {}),
+      data,
+      items,
+      after: nextAfter,
+      runId: data.run_id || prev.runId || "",
+      fetchedAt: Date.now(),
+      nextPollAt: Date.now() + pollIntervalMs({ terminal, hasMore: Boolean(data.has_more) }),
+      loading: false,
+      error: data.error || "",
+    });
+    renderCurrent();
+  } catch (err) {
+    if (getActiveProjectId() !== pid) return;
+    dd.streamCache.set(taskId, {
+      ...prev,
       loading: false,
       fetchedAt: Date.now(),
+      nextPollAt: Date.now() + pollIntervalMs({ terminal: false, hasMore: false }),
       error: err.message,
     });
     if (!silent) renderCurrent();
   }
 }
 
-async function ensureStageExtraData(stageId) {
-  if (dd.extraCache.loadingStage === stageId) return;
-  if (stageId === "requirements" && dd.extraCache.slices === null) {
-    dd.extraCache.loadingStage = stageId;
-    try {
-      dd.extraCache.slices = await api("/vernal-api/slices");
-    } catch {
-      dd.extraCache.slices = [];
-    } finally {
-      dd.extraCache.loadingStage = "";
-      renderCurrent();
-    }
-  } else if ((stageId === "architecture" || stageId === "detailed_design") && (dd.extraCache.council === null || dd.extraCache.plan === null)) {
-    dd.extraCache.loadingStage = stageId;
-    try {
-      const [c, p] = await Promise.all([api("/vernal-api/council"), api("/vernal-api/plan")]);
-      dd.extraCache.council = c;
-      dd.extraCache.plan = p;
-    } catch {
-      dd.extraCache.council = { messages: [] };
-      dd.extraCache.plan = {};
-    } finally {
-      dd.extraCache.loadingStage = "";
-      renderCurrent();
-    }
-  }
-}
-
 export function pollOpenTaskStreams() {
   if (!dd.lastState || dd.lastState.workspace_initialized === false) return;
-  if (!["implementation", "testing", "code_review"].includes(dd.selectedStageId || "")) return;
-  const tasksById = new Map((dd.lastState.tasks || []).map((t) => [t.task_id, t]));
-  for (const tid of dd.expandedTasks) {
-    const t = tasksById.get(tid);
-    if (!t) continue;
-    if (["IN_PROGRESS", "VERIFYING", "REVIEWING", "FUSED"].includes(t.status)) {
-      fetchTaskStream(tid, { force: true, silent: true });
-    }
+  const mission = currentMission();
+  if (mission && ["define", "spec", "plan"].includes(dd.selectedStepId || "")) {
+    pollMissionExecution();
+  }
+  if (dd.selectedStepId !== "build") return;
+  const tid = dd.focusedTaskId;
+  if (!tid) return;
+  const t = (dd.lastState.tasks || []).find((x) => x.task_id === tid);
+  if (!t) return;
+  if (["IN_PROGRESS", "VERIFYING", "REVIEWING", "FUSED"].includes(t.status)) {
+    fetchTaskStream(tid, { force: false, silent: true });
   }
 }
 
-export function renderStreamItemHtml(item) {
-  const ts = fmtTimeShort(item.timestamp);
-  const tsHtml = ts ? `<time class="vst-time">${esc(ts)}</time>` : "";
-  if (item.kind === "thought") {
-    return `<div class="vst-item vst-thought">
-      <div class="vst-item-head"><span class="vst-badge thought">思考</span><span class="vst-item-title">${esc(item.title || "模型思考")}</span>${tsHtml}</div>
-      <div class="vst-prose">${formatRichInline(item.body)}</div>
-    </div>`;
-  }
-  if (item.kind === "message") {
-    return `<div class="vst-item vst-message">
-      <div class="vst-item-head"><span class="vst-badge message">进展</span><span class="vst-item-title">${esc(item.title || "智能体汇报")}</span>${tsHtml}</div>
-      <div class="vst-prose">${formatRichInline(item.body)}</div>
-    </div>`;
-  }
-  if (item.kind === "tool") {
-    const st = item.status || "";
-    const stCls = st === "failed" ? "err" : st === "in_progress" ? "running" : "ok";
-    const stTxt = st === "failed" ? "失败" : st === "in_progress" ? "已发起" : st === "completed" || st === "succeeded" ? "已执行" : "已记录";
-    const isShort = (item.body || "").length <= 120 && !(item.body || "").includes("\n");
-    return `<details class="vst-item vst-tool" ${isShort ? "" : ""}>
-      <summary class="vst-tool-sum">
-        <span class="vst-tool-left">
-          <span class="vst-badge tool">⌘</span>
-          <span class="vst-tool-title">${esc(item.title || "执行命令")}</span>
-        </span>
-        <span class="vst-tool-right">
-          <span class="vst-mini-pill ${stCls}">${stTxt}</span>
-          ${tsHtml}
-        </span>
-      </summary>
-      <pre class="vst-code">${esc(item.body || "")}</pre>
-    </details>`;
-  }
-  if (item.kind === "stdout" || item.kind === "stderr") {
-    const lines = (item.body || "").split("\n");
-    const isErr = item.kind === "stderr";
-    if (lines.length <= 6 && (item.body || "").length <= 420) {
-      return `<div class="vst-item ${isErr ? "vst-stderr" : "vst-stdout"}">
-        <div class="vst-item-head"><span class="vst-badge ${isErr ? "err" : "stdout"}">${isErr ? "诊断" : "输出"}</span><span class="vst-item-title">${esc(item.title || "终端输出")}</span>${tsHtml}</div>
-        <pre class="vst-code compact">${esc(item.body || "")}</pre>
-      </div>`;
-    }
-    return `<details class="vst-item ${isErr ? "vst-stderr" : "vst-stdout"}">
-      <summary class="vst-tool-sum">
-        <span class="vst-tool-left">
-          <span class="vst-badge ${isErr ? "err" : "stdout"}">${isErr ? "诊断" : "输出"}</span>
-          <span class="vst-tool-title">${esc(item.title || "终端输出")}（${lines.length} 行）</span>
-        </span>
-        <span class="vst-tool-right">${tsHtml}</span>
-      </summary>
-      <pre class="vst-code">${esc(item.body || "")}</pre>
-    </details>`;
-  }
-  return `<div class="vst-item vst-system">
-    <div class="vst-item-head"><span class="vst-badge system">平台</span><span class="vst-item-title">${esc(item.title || "系统")}</span>${tsHtml}</div>
-    <div class="vst-sys-body">${esc(item.body || "")}</div>
+function renderCheckItem(label, statusText, tone = "idle") {
+  return `<div class="v5-check-item">
+    <span class="v5-check-dot tone-${tone}"></span>
+    <span class="v5-check-label">${esc(label)}</span>
+    <span class="v5-check-val tone-${tone}">${esc(statusText)}</span>
   </div>`;
 }
 
-function renderNodeAccordionHtml(taskId, node, idx) {
-  const nKey = `${taskId}:${node.id}`;
-  const isOpen = dd.expandedNodes.has(nKey);
-  const nst = node.status || "pending";
-  const stepCls =
-    nst === "succeeded"
-      ? "ok"
-      : nst === "running" || nst === "waiting"
-        ? "running"
-        : nst === "failed" || nst === "cancelled"
-          ? "err"
-          : nst === "waiting_approval"
-            ? "warn"
-            : "";
-  const icon = NODE_STATUS_ICON[nst] || "○";
-  const items = node.items || [];
-  const mainItems = items.filter((it) => it.kind !== "system");
-  const sysItems = items.filter((it) => it.kind === "system");
-  const showSys = dd.showPlatformNodes.has(nKey);
-  const visibleItems = showSys ? items : mainItems;
-
-  const thoughtCount = mainItems.filter((it) => it.kind === "thought" || it.kind === "message").length;
-  const toolCount = Math.max(Number(node.tool_calls || 0), mainItems.filter((it) => it.kind === "tool").length);
-  const metaChips = [];
-  if (node.provider) metaChips.push(node.provider);
-  if (thoughtCount > 0) metaChips.push(`${thoughtCount} 段思考/汇报`);
-  if (toolCount > 0) metaChips.push(`${toolCount} 次命令`);
-  if (node.elapsed_sec !== null && node.elapsed_sec !== undefined && nst !== "pending") {
-    metaChips.push(fmtDurationSec(node.elapsed_sec));
-  }
-
-  let bodyHtml = "";
-  if (isOpen) {
-    const errBlock = node.error ? `<div class="vdd-inline-alert err"><strong>节点错误：</strong>${esc(node.error)}</div>` : "";
-    const outBlock =
-      node.output_preview && !mainItems.some((it) => it.body && it.body.includes(node.output_preview.slice(0, 40)))
-        ? `<div class="vst-item vst-message"><div class="vst-item-head"><span class="vst-badge message">总结</span><span class="vst-item-title">节点输出摘要</span></div><div class="vst-prose">${formatRichInline(node.output_preview)}</div></div>`
-        : "";
-    const streamHtml = visibleItems.length
-      ? visibleItems.map(renderStreamItemHtml).join("")
-      : nst === "pending"
-        ? `<div class="vdd-empty-inline">等待前置节点完成后自动进入此步骤…</div>`
-        : `<div class="vdd-empty-inline">暂无详细思考/命令记录${sysItems.length ? `（另有 ${sysItems.length} 条平台调度日志可展开查看）` : "，正在同步…"}</div>`;
-    const liveFoot =
-      nst === "running" || nst === "waiting"
-        ? `<div class="vst-live-foot"><i></i>正在实时同步该节点的思考链与命令流（每 4 秒自动刷新）</div>`
-        : "";
-    const sysToggle = sysItems.length
-      ? `<div class="vst-sys-bar"><button type="button" class="btn btn-xs" data-vdd-sys="${esc(nKey)}">${showSys ? `隐藏平台底层事件 (${sysItems.length})` : `显示平台底层事件 (${sysItems.length})`}</button></div>`
-      : "";
-
-    bodyHtml = `<div class="vdd-node-body">
-      ${errBlock}
-      <div class="vst-feed">${streamHtml}${outBlock}</div>
-      ${liveFoot}
-      ${sysToggle}
-    </div>`;
-  }
-
-  return `<div class="vdd-node ${stepCls} ${isOpen ? "is-open" : ""}">
-    <button type="button" class="vdd-node-head" data-vdd-node="${esc(nKey)}" aria-expanded="${isOpen ? "true" : "false"}">
-      <span class="vdd-node-left">
-        <span class="vdd-node-icon ${stepCls}">${icon}</span>
-        <span class="vdd-node-idx">${idx + 1}.</span>
-        <strong class="vdd-node-title">${esc(node.title || node.id)}</strong>
-        <span class="vdd-node-state ${stepCls}">${esc(NODE_STATUS_CN[nst] || nst)}</span>
-      </span>
-      <span class="vdd-node-right">
-        ${metaChips.map((c) => `<span class="vdd-meta-chip">${esc(c)}</span>`).join("")}
-        <span class="vdd-chevron">${isOpen ? "▾" : "▸"}</span>
-      </span>
-    </button>
-    ${bodyHtml}
+function renderMissionSwitcher(missions, activeMission) {
+  if (!missions || missions.length <= 1) return "";
+  return `<div class="v5-mission-pick">
+    <select id="v5-mission-select" aria-label="切换需求">
+      ${missions
+        .map(
+          (m) =>
+            `<option value="${esc(m.feature_id)}" ${activeMission && m.feature_id === activeMission.feature_id ? "selected" : ""}>${esc(
+              m.brief.slice(0, 36)
+            )}</option>`
+        )
+        .join("")}
+      <option value="__new__" ${dd.creatingMission ? "selected" : ""}>+ 新增需求</option>
+    </select>
   </div>`;
 }
 
-function renderTaskRowHtml(t, runInfo) {
-  const tid = t.task_id;
-  const isOpen = dd.expandedTasks.has(tid);
-  const st = t.status || "READY";
-  const isActive = ["IN_PROGRESS", "VERIFYING", "REVIEWING"].includes(st);
-  const isDone = ["APPROVED", "MERGED"].includes(st);
-  const isErr = st === "FUSED" || Boolean(runInfo?.stalled);
-  const stCls = isErr ? "err" : isDone ? "ok" : isActive ? "running" : st === "AWAITING_HUMAN_REVIEW" ? "warn" : "";
+function renderRightMissionCards(stepId, state, mission, featObj) {
+  const qr = mission?.quality_review || featObj?.quality_review || null;
+  const specRev = featObj?.sources?.spec;
+  const planRev = featObj?.sources?.plan;
+  const tasks = state?.tasks || [];
+  const blockingCount = (mission?.questions || []).filter((q) => q.status === "OPEN" && q.severity === "BLOCKING").length;
+  const prereqCount = (mission?.prerequisites || []).length;
+  const routeLabel =
+    mission?.route?.clarity_level === "READY_LITE"
+      ? "轻量双 Run"
+      : mission?.route?.clarity_level
+        ? "标准多包"
+        : "待评估";
 
-  const cache = dd.streamCache.get(tid);
-  const nodes = cache?.data?.nodes?.length ? cache.data.nodes : runInfo?.nodes || [];
-  const activeNode = nodes.find((n) => ["running", "waiting", "waiting_approval", "failed"].includes(n.status));
-  const poolTxt = runInfo?.pool ? POOL_LABELS[runInfo.pool] || runInfo.pool : "";
-  const elapsedTxt = runInfo?.elapsed_sec !== null && runInfo?.elapsed_sec !== undefined ? fmtDurationSec(runInfo.elapsed_sec) : "";
-  const currentPill = activeNode
-    ? `<span class="vdd-cur-node ${activeNode.status === "failed" ? "err" : "running"}">● ${esc(activeNode.title || activeNode.id)}</span>`
-    : st === "BLOCKED" && (t.depends_on || []).length
-      ? `<span class="vdd-meta-chip">依赖 ${esc(t.depends_on.join(", "))}</span>`
-      : "";
+  let checksHtml = "";
+  if (stepId === "define") {
+    checksHtml = [
+      renderCheckItem("研发目标", mission ? `第 ${mission.revision || 1} 版` : "待填写", mission ? "done" : "waiting"),
+      renderCheckItem("关键决策", blockingCount > 0 ? `${blockingCount} 项待确认` : mission ? "无阻塞项" : "待评估", blockingCount > 0 ? "waiting" : mission ? "done" : "idle"),
+      renderCheckItem("交付前置", prereqCount > 0 ? `${prereqCount} 项待核验` : "无阻断前置", prereqCount > 0 ? "waiting" : "done"),
+      renderCheckItem("推荐通道", routeLabel, mission?.route ? "done" : "idle"),
+    ].join("");
+  } else if (stepId === "spec") {
+    const crit = qr?.counts?.CRITICAL || 0;
+    const warn = qr?.counts?.WARNING || 0;
+    const gate = latestPendingGate(dd.processData, ["srs_approval"]);
+    const gateInfo = gate ? describeGateState(gate.rec) : null;
+    checksHtml = [
+      renderCheckItem("功能规格", specRev ? `第 ${specRev.rev_no} 版` : "待生成", specRev ? "done" : "idle"),
+      renderCheckItem(
+        "质量检查",
+        qr && qr.status !== "MISSING" ? `严重 ${crit} · 提醒 ${warn}` : "待检查",
+        crit > 0 ? "failed" : qr?.is_current ? "done" : "idle"
+      ),
+      renderCheckItem(
+        "规格门禁",
+        gateInfo ? (gateInfo.canApprove ? "满足审批条件" : "待满足前置") : mission?.state === "PUBLISHED" || tasks.length ? "已批准" : "待进入",
+        gateInfo?.canApprove ? "waiting" : tasks.length || mission?.state === "NEEDS_PLAN" || mission?.state === "READY_TO_PUBLISH" ? "done" : "idle"
+      ),
+      renderCheckItem("交付通道", routeLabel, mission?.route ? "done" : "idle"),
+    ].join("");
+  } else {
+    const pkgCount = (mission?.packages || []).length || tasks.length;
+    checksHtml = [
+      renderCheckItem("技术方案", planRev ? `第 ${planRev.rev_no} 版` : state?.plan_summary ? "已生成" : "待生成", planRev || state?.plan_summary ? "done" : "idle"),
+      renderCheckItem("工作包数量", pkgCount > 0 ? `${pkgCount} 个` : "待拆解", pkgCount > 0 ? "done" : "idle"),
+      renderCheckItem("冻结状态", tasks.length > 0 ? "已冻结入库" : mission?.state === "READY_TO_PUBLISH" ? "待确认冻结" : "未冻结", tasks.length > 0 ? "done" : mission?.state === "READY_TO_PUBLISH" ? "waiting" : "idle"),
+      renderCheckItem("里程碑", `${(state?.milestones || []).length} 个`, (state?.milestones || []).length ? "done" : "idle"),
+    ].join("");
+  }
+
+  return `<aside class="v5-side-stack">
+    <section class="v5-side-card">
+      <div class="v5-side-head"><h3>本步交付物与检查点</h3></div>
+      <div class="v5-check-list">${checksHtml}</div>
+    </section>
+    <section class="v5-side-card">
+      <div class="v5-side-head"><h3>执行进展与返工轮次</h3></div>
+      <div id="v5-mission-stream"></div>
+    </section>
+  </aside>`;
+}
+
+function renderStepDefine(state, mission, featObj) {
+  const missions = dd.specData?.missions || [];
+  const running = Boolean(dd.specData?.running || mission?.state === "RUNNING");
+  const display = resolveDisplayState(mission, running);
+  const blocking = (mission?.questions || []).filter((q) => q.status === "OPEN" && q.severity === "BLOCKING");
+  const defaults = (mission?.questions || []).filter((q) => q.status === "AUTO_DEFAULTED");
+  const prereqs = mission?.prerequisites || [];
+  const showComposer = !mission || dd.creatingMission || dd.editingBrief;
 
   let bodyHtml = "";
-  if (isOpen) {
-    const stallAlert = runInfo?.stalled
-      ? `<div class="vdd-inline-alert warn"><strong>⚠ 异常提醒：</strong><span>${esc(runInfo.stalled_reason || "当前任务长时间无进展")}</span></div>`
-      : t.failure_reason
-        ? `<div class="vdd-inline-alert err"><strong>失败原因：</strong><span>${esc(t.failure_reason)}</span></div>`
-        : "";
-    const canRetry = Boolean(runInfo?.stalled || st === "FUSED" || runInfo?.run_status === "failed" || runInfo?.run_status === "cancelled");
-    const runId = t.loopforge_run_id || runInfo?.run_id || cache?.data?.run_id || "";
-    const actionsHtml = `<div class="vdd-task-toolbar">
-      <div class="vdd-task-desc">${esc(t.description || "")}</div>
-      <div class="vset-inline-actions">
-        ${canRetry ? `<button type="button" class="btn btn-sm btn-primary" data-vdd-restart="${esc(tid)}">一键重试此任务</button>` : ""}
-        <button type="button" class="btn btn-sm" data-vdd-refresh-stream="${esc(tid)}">刷新执行流</button>
-        <button type="button" class="btn btn-sm" data-vdd-drawer="${esc(tid)}" data-vdd-tab="diff">代码 Diff</button>
-        <button type="button" class="btn btn-sm" data-vdd-drawer="${esc(tid)}" data-vdd-tab="verify">验收与门禁</button>
-        ${runId ? `<button type="button" class="btn btn-sm" data-vdd-run="${esc(runId)}">原生 Run ↗</button>` : ""}
-      </div>
-    </div>`;
-
-    let innerLayerHtml = "";
-    if (nodes.length > 0) {
-      innerLayerHtml = `<div class="vdd-nodes-stack">${nodes.map((n, i) => renderNodeAccordionHtml(tid, n, i)).join("")}</div>`;
-    } else if (cache?.loading) {
-      innerLayerHtml = `<div class="vdd-empty-inline">正在拉取该任务的 SOP 节点与思考流…</div>`;
-    } else if (isActive || isDone || st === "FUSED" || st === "AWAITING_HUMAN_REVIEW") {
-      const fallbackEvs = cache?.data?.fallback_events || [];
-      innerLayerHtml = fallbackEvs.length
-        ? `<div class="vst-feed">${fallbackEvs
-            .slice(-12)
-            .map((ev) =>
-              renderStreamItemHtml({
-                kind: ev.event_type === "agent.command" ? "tool" : ev.event_type === "agent.warning" ? "stderr" : "message",
-                title: ev.event_type || "事件",
-                body: ev.message || "",
-                timestamp: ev.created_at || "",
-              })
-            )
-            .join("")}</div>`
-        : `<div class="vdd-empty-inline">尚未产生底层节点记录（${esc(t.latest_activity?.message || "等待执行机上报")}）。</div>`;
-    } else {
-      const criteria = (t.acceptance_criteria || []).map((c) => `<li>${esc(c)}</li>`).join("");
-      const paths = (t.allowed_paths || []).join(", ");
-      const cmds = (t.verify_cmds || []).join(" && ");
-      innerLayerHtml = `<div class="vdd-spec-box">
-        ${criteria ? `<div><strong>验收标准</strong><ul>${criteria}</ul></div>` : ""}
-        <div class="vdd-spec-meta">
-          ${paths ? `<span>允许修改：<code>${esc(paths)}</code></span>` : ""}
-          ${cmds ? `<span>验证命令：<code>${esc(cmds)}</code></span>` : ""}
+  if (showComposer) {
+    const initialVal = dd.editingBrief && mission ? dd.goalDraft || mission.brief : dd.goalDraft;
+    bodyHtml = `
+      <div class="v5-composer">
+        <label class="v5-field-label" for="v5-goal-input">说明本轮研发目标、范围边界与验收方式</label>
+        <textarea id="v5-goal-input" class="v5-goal-textarea" rows="8" maxlength="50000" placeholder="例如：新增项目导出接口，支持 JSON 与 CSV 两种格式，附带单元测试并在 2 秒内完成…">${esc(initialVal)}</textarea>
+        <div class="v5-action-row">
+          <button type="button" class="btn btn-primary btn-lg" id="v5-goal-submit" ${running ? "disabled" : ""}>${dd.editingBrief ? "保存修订并重新评估" : "保存并评估需求"}</button>
+          ${dd.editingBrief || dd.creatingMission ? `<button type="button" class="btn btn-lg" id="v5-goal-cancel">取消</button>` : ""}
         </div>
       </div>`;
+  } else {
+    const alertHtml =
+      mission.last_error || mission.blocker
+        ? `<div class="v5-alert ${display.key === "REWORK_EXHAUSTED" ? "tone-exhausted" : "tone-failed"}" role="alert">
+            ${display.categoryLabel ? `<strong>${esc(display.categoryLabel)}：</strong>` : ""}
+            <span>${esc(mission.last_error || mission.blocker)}</span>
+          </div>`
+        : "";
+
+    const questionsHtml = blocking.length
+      ? `<div class="v5-section">
+          <div class="v5-section-title">待确认的关键决策</div>
+          <div class="vq-stack">
+            ${blocking
+              .map((q) =>
+                renderQuestionCardHtml(q, {
+                  currentAnswer: dd.answerDrafts.get(q.clarify_id)?.answer ?? q.answer ?? "",
+                  currentSupplement: dd.answerDrafts.get(q.clarify_id)?.supplement ?? "",
+                  idPrefix: "v5",
+                })
+              )
+              .join("")}
+          </div>
+          <div class="v5-action-row">
+            <button type="button" class="btn btn-primary btn-lg" id="v5-submit-answers" ${running ? "disabled" : ""}>确认回答并继续</button>
+          </div>
+        </div>`
+      : "";
+
+    const defaultsHtml = defaults.length
+      ? `<details class="v5-well-details">
+          <summary>已自动采用 ${defaults.length} 项低风险默认值（可按需修改）</summary>
+          <div class="v5-well-details-body vq-stack">
+            ${defaults
+              .map((q) =>
+                renderQuestionCardHtml(q, {
+                  currentAnswer: dd.answerDrafts.get(q.clarify_id)?.answer ?? q.answer ?? "",
+                  currentSupplement: dd.answerDrafts.get(q.clarify_id)?.supplement ?? "",
+                  idPrefix: "v5",
+                })
+              )
+              .join("")}
+          </div>
+        </details>`
+      : "";
+
+    const prereqHtml = prereqs.length
+      ? `<div class="v5-section">
+          <div class="v5-section-title">交付前置条件核验</div>
+          ${prereqs
+            .map(
+              (p) => `<div class="v5-well v5-prereq-card">
+                <strong>${esc(p.description)}</strong>
+                <p class="muted">${esc(p.evidence_needed)}</p>
+                <div class="inline-form">
+                  <input type="text" data-v5-prereq="${esc(p.key)}" value="${esc(dd.prereqDrafts.get(p.key) || "")}" placeholder="填写实际核验结果或证据路径" />
+                  <button type="button" class="btn btn-primary btn-sm" data-v5-prereq-save="${esc(p.key)}">提交核验</button>
+                </div>
+              </div>`
+            )
+            .join("")}
+        </div>`
+      : "";
+
+    const repairFindingsHtml = (mission.repair?.findings || []).length
+      ? `<div class="v5-alert tone-exhausted">
+          <strong>自动修正已达上限（${Number(mission.repair.round || 0)} 轮）</strong>
+          <ul>${mission.repair.findings.map((f) => `<li>${esc(f.message)}</li>`).join("")}</ul>
+        </div>`
+      : "";
+
+    let primaryCta = "";
+    if (!blocking.length && !prereqs.length) {
+      if (display.canRetryFailed) {
+        primaryCta = `<div class="v5-action-row">
+          <button type="button" class="btn btn-primary btn-lg" id="v5-retry-failed" ${running ? "disabled" : ""}>重试当前步骤</button>
+          <button type="button" class="btn btn-lg" id="v5-edit-brief">补充修订目标</button>
+        </div>`;
+      } else if (display.key === "REWORK_EXHAUSTED") {
+        primaryCta = `<div class="v5-action-row">
+          <button type="button" class="btn btn-primary btn-lg" id="v5-edit-brief">补充目标说明</button>
+        </div>`;
+      } else if (mission.state === "RUNNING" && !dd.specData?.running) {
+        primaryCta = `<div class="v5-action-row">
+          <button type="button" class="btn btn-primary btn-lg" id="v5-recover">核对执行记录并恢复</button>
+        </div>`;
+      } else if (["NEEDS_ASSESSMENT", "NEEDS_CHECKLIST", "NEEDS_PLAN"].includes(mission.state) && !running) {
+        primaryCta = `<div class="v5-action-row">
+          <button type="button" class="btn btn-primary btn-lg" id="v5-continue">开始需求评估</button>
+          <button type="button" class="btn btn-lg" id="v5-edit-brief">编辑目标</button>
+        </div>`;
+      } else if (["WAITING_APPROVAL", "CHECKLIST_BLOCKED"].includes(mission.state)) {
+        primaryCta = `<div class="v5-action-row">
+          <button type="button" class="btn btn-primary btn-lg" data-v5-goto="spec">前往第 2 步审定规格 →</button>
+        </div>`;
+      } else if (["READY_TO_PUBLISH", "PUBLISHED"].includes(mission.state)) {
+        primaryCta = `<div class="v5-action-row">
+          <button type="button" class="btn btn-primary btn-lg" data-v5-goto="${(state.tasks || []).length ? "build" : "plan"}">${(state.tasks || []).length ? "查看开发与验证 →" : "前往第 3 步确认方案 →"}</button>
+        </div>`;
+      }
     }
 
-    bodyHtml = `<div class="vdd-task-body">
-      ${stallAlert}
-      ${actionsHtml}
-      ${innerLayerHtml}
-    </div>`;
+    bodyHtml = `
+      <div class="v5-well v5-brief-display">
+        <div class="v5-well-label">当前研发目标</div>
+        <p class="v5-brief-text">${esc(mission.brief)}</p>
+      </div>
+      ${alertHtml}
+      ${repairFindingsHtml}
+      ${questionsHtml}
+      ${prereqHtml}
+      ${defaultsHtml}
+      ${primaryCta}
+      ${dd.preflightEvidence && !dd.preflightEvidence.ready ? renderPreflightChecksHtml(dd.preflightEvidence) : ""}
+    `;
   }
 
-  return `<article class="vdd-task ${stCls} ${isOpen ? "is-open" : ""}">
-    <button type="button" class="vdd-task-head" data-vdd-task="${esc(tid)}" aria-expanded="${isOpen ? "true" : "false"}">
-      <span class="vdd-task-left">
-        <span class="vdd-dot ${stCls}"></span>
-        <span class="vmc-task-code">${esc(tid)}</span>
-        <strong class="vdd-task-title">${esc(t.title)}</strong>
-        ${currentPill}
-      </span>
-      <span class="vdd-task-right">
-        ${poolTxt ? `<span class="vdd-meta-chip">${esc(poolTxt)}</span>` : ""}
-        ${elapsedTxt ? `<span class="vmc-elapsed">${esc(elapsedTxt)}</span>` : ""}
-        <span class="status-pill ${esc(st)}">${esc(TASK_STATUS_CN[st] || st)}</span>
-        <span class="vdd-chevron">${isOpen ? "▾" : "▸"}</span>
-      </span>
-    </button>
-    ${bodyHtml}
-  </article>`;
+  return `<div class="v5-grid">
+    <section class="v5-hero-card">
+      <header class="v5-hero-head">
+        <div class="v5-hero-title-wrap">
+          <span class="v5-hero-step">01</span>
+          <h2>明确需求</h2>
+          ${mission && !dd.creatingMission ? renderDisplayStateBadge(display) : ""}
+        </div>
+        <div class="v5-hero-tools">
+          ${renderMissionSwitcher(missions, mission)}
+          ${mission && !showComposer && !running ? `<button type="button" class="btn btn-sm" id="v5-new-mission">+ 新增需求</button>` : ""}
+        </div>
+      </header>
+      ${bodyHtml}
+    </section>
+    ${renderRightMissionCards("define", state, mission, featObj)}
+  </div>`;
 }
 
-function renderImplementationStage(stage, state, liveProgress) {
+function renderStepSpec(state, mission, featObj) {
+  const running = Boolean(dd.specData?.running || mission?.state === "RUNNING");
+  const display = resolveDisplayState(mission, running);
+  const specRev = featObj?.sources?.spec;
+  const qr = mission?.quality_review || featObj?.quality_review || null;
+  const gate = latestPendingGate(dd.processData, ["srs_approval"]);
+  const gateInfo = gate ? describeGateState(gate.rec) : null;
+  const isLite = Boolean(mission?.lite_revisions && Object.keys(mission.lite_revisions).length);
+  const ca = mission?.config_alignment;
+
+  let gateActionHtml = "";
+  if (gate && gateInfo) {
+    const blockerBtn =
+      gateInfo.code === "OPEN_QUESTIONS" || gateInfo.code === "PREREQUISITES_UNVERIFIED"
+        ? `<button type="button" class="btn btn-primary btn-lg" data-v5-goto="define">返回第 1 步处理</button>`
+        : ["CHECKLIST_MISSING", "CHECKLIST_STALE", "CHECKLIST_FINDINGS_MISSING"].includes(gateInfo.code) && mission
+          ? `<button type="button" class="btn btn-primary btn-lg" id="v5-continue" ${running ? "disabled" : ""}>执行规格质量检查</button>`
+          : gateInfo.actionView
+            ? `<button type="button" class="btn btn-lg" data-vdd-jump-view="${esc(gateInfo.actionView)}">${esc(gateInfo.actionLabel || "打开文档中心")}</button>`
+            : "";
+
+    gateActionHtml = `
+      <div class="v5-gate-panel ${gateInfo.canApprove ? "is-ready" : "is-blocked"}" data-gate-blocker-code="${esc(gateInfo.code)}">
+        <div class="v5-gate-copy">
+          <strong>${esc(gate.gate.name)} · v${gate.rec.target_version || 0}</strong>
+          <p class="muted">${esc(gateInfo.detail)}</p>
+        </div>
+        <div class="v5-action-row">
+          ${
+            gateInfo.canApprove
+              ? `<button type="button" class="btn btn-primary btn-lg" data-v5-gate-pass="${gate.rec.record_id}" data-gate-round="${gate.rec.round}" data-gate-sha="${esc(gate.rec.target_sha || "")}">${isLite ? "批准规格并直接交付" : "批准规格并继续"}</button>`
+              : blockerBtn
+          }
+          ${
+            gateInfo.canWaive
+              ? `<details class="v5-waive-disclosure">
+                  <summary class="btn btn-lg">驳回 / 豁免</summary>
+                  <div class="v5-waive-pop">
+                    <textarea id="v5-gate-comment" rows="2" placeholder="填写豁免或驳回原因…"></textarea>
+                    <div class="v5-action-row">
+                      <button type="button" class="btn btn-sm" data-v5-gate-waive="${gate.rec.record_id}" data-gate-round="${gate.rec.round}" data-gate-sha="${esc(gate.rec.target_sha || "")}">确认豁免放行</button>
+                      <button type="button" class="btn btn-sm btn-danger" data-v5-gate-reject="${gate.rec.record_id}" data-gate-round="${gate.rec.round}" data-gate-sha="${esc(gate.rec.target_sha || "")}">驳回修订</button>
+                    </div>
+                  </div>
+                </details>`
+              : ""
+          }
+        </div>
+      </div>`;
+  } else if (mission?.state === "NEEDS_CHECKLIST") {
+    gateActionHtml = `<div class="v5-action-row"><button type="button" class="btn btn-primary btn-lg" id="v5-continue" ${running ? "disabled" : ""}>执行规格质量检查</button></div>`;
+  } else if (display.canRetryFailed) {
+    gateActionHtml = `<div class="v5-action-row"><button type="button" class="btn btn-primary btn-lg" id="v5-retry-failed" ${running ? "disabled" : ""}>重试当前步骤</button></div>`;
+  } else if (["NEEDS_PLAN", "READY_TO_PUBLISH", "PUBLISHED"].includes(mission?.state) || (state.tasks || []).length) {
+    gateActionHtml = `<div class="v5-action-row"><button type="button" class="btn btn-primary btn-lg" data-v5-goto="plan">前往第 3 步确认方案 →</button></div>`;
+  }
+
+  const alignHtml =
+    ca && !ca.aligned && ca.can_convert_to_recommended
+      ? `<div class="v5-well v5-align-bar">
+          <span>${esc(ca.mismatch_reason || "推荐配置与当前项目配置不同。")}</span>
+          <button type="button" class="btn btn-sm" id="v5-convert-profile" ${running ? "disabled" : ""}>切换至 ${esc(ca.recommended_preset)} / ${esc(ca.recommended_process)}</button>
+        </div>`
+      : "";
+
+  const specBody = specRev
+    ? `<div class="v5-well v5-doc-well">
+        <div class="v5-well-head">
+          <span>功能规格正文 · 第 ${specRev.rev_no} 版</span>
+          <button type="button" class="btn btn-xs" data-vdd-jump-view="council">高级修订</button>
+        </div>
+        <pre class="v5-doc-pre">${esc(specRev.content_text)}</pre>
+      </div>`
+    : `<div class="v5-empty-well">尚未生成功能规格。请先在第 1 步填写需求并启动评估。<div class="v5-action-row"><button type="button" class="btn btn-primary" data-v5-goto="define">前往第 1 步明确需求</button></div></div>`;
+
+  const litePackagesHtml =
+    isLite && (mission?.packages || []).length
+      ? `<div class="v5-section">
+          <div class="v5-section-title">轻量单包交付预览（批准规格后直接启动）</div>
+          ${renderWorkPackageBentoHtml(mission.packages)}
+        </div>`
+      : "";
+
+  return `<div class="v5-grid">
+    <section class="v5-hero-card">
+      <header class="v5-hero-head">
+        <div class="v5-hero-title-wrap">
+          <span class="v5-hero-step">02</span>
+          <h2>审定规格</h2>
+          ${mission ? renderDisplayStateBadge(display) : ""}
+        </div>
+      </header>
+      ${alignHtml}
+      ${specBody}
+      ${litePackagesHtml}
+      ${renderQualityReviewHtml(qr, { id: "v5-quality-review" })}
+      ${gateActionHtml}
+      ${dd.preflightEvidence && !dd.preflightEvidence.ready ? renderPreflightChecksHtml(dd.preflightEvidence) : ""}
+    </section>
+    ${renderRightMissionCards("spec", state, mission, featObj)}
+  </div>`;
+}
+
+function renderStepPlan(state, mission, featObj) {
+  ensurePlanDoc();
+  const running = Boolean(dd.specData?.running || mission?.state === "RUNNING" || state.planning);
+  const display = resolveDisplayState(mission, running);
+  const planRev = featObj?.sources?.plan;
+  const packages = mission?.packages || [];
   const tasks = state.tasks || [];
-  const milestones = state.milestones || [];
+  const summaryText = planRev?.content_text || dd.planDoc?.plan?.summary || state.plan_summary || "";
+
+  const cardsSource = packages.length ? packages : tasks;
+  const bentoHtml = cardsSource.length
+    ? renderWorkPackageBentoHtml(cardsSource)
+    : `<div class="v5-empty-well">尚未拆解可执行工作包。规格批准后将自动生成技术方案与工作包划分。</div>`;
+
+  let ctaHtml = "";
+  if (mission?.state === "NEEDS_PLAN" && !running) {
+    ctaHtml = `<div class="v5-action-row"><button type="button" class="btn btn-primary btn-lg" id="v5-continue">生成技术方案与工作包</button></div>`;
+  } else if (mission?.state === "READY_TO_PUBLISH" && !running) {
+    ctaHtml = `<div class="v5-action-row"><button type="button" class="btn btn-primary btn-lg" id="v5-publish-packages">冻结工作包并进入开发</button></div>`;
+  } else if (display.canRetryFailed) {
+    ctaHtml = `<div class="v5-action-row"><button type="button" class="btn btn-primary btn-lg" id="v5-retry-failed" ${running ? "disabled" : ""}>重试当前步骤</button></div>`;
+  } else if (state.status === "PLANNED" && !state.planning) {
+    ctaHtml = `<div class="v5-action-row"><button type="button" class="btn btn-primary btn-lg" data-vdd-approve-start="1">批准方案并启动研发</button></div>`;
+  } else if (state.status === "APPROVED" && tasks.length && !state.scheduler_running) {
+    ctaHtml = `<div class="v5-action-row"><button type="button" class="btn btn-primary btn-lg" data-vdd-resume="1">启动研发交付</button></div>`;
+  } else if (tasks.length) {
+    ctaHtml = `<div class="v5-action-row"><button type="button" class="btn btn-primary btn-lg" data-v5-goto="build">前往第 4 步查看开发实况 →</button></div>`;
+  }
+
+  return `<div class="v5-grid">
+    <section class="v5-hero-card">
+      <header class="v5-hero-head">
+        <div class="v5-hero-title-wrap">
+          <span class="v5-hero-step">03</span>
+          <h2>确认方案</h2>
+          ${mission ? renderDisplayStateBadge(display) : ""}
+        </div>
+      </header>
+      ${
+        summaryText
+          ? `<div class="v5-well v5-plan-well">
+              <div class="v5-well-label">实施方案摘要</div>
+              <pre class="v5-doc-pre compact">${esc(summaryText.slice(0, 4000))}</pre>
+            </div>`
+          : ""
+      }
+      <div class="v5-section">
+        <div class="v5-section-title">工作包划分（${cardsSource.length} 项）</div>
+        ${bentoHtml}
+      </div>
+      ${ctaHtml}
+      ${dd.preflightEvidence && !dd.preflightEvidence.ready ? renderPreflightChecksHtml(dd.preflightEvidence) : ""}
+    </section>
+    ${renderRightMissionCards("plan", state, mission, featObj)}
+  </div>`;
+}
+
+function resolveFocusedTask(tasks) {
+  if (!tasks.length) return null;
+  if (dd.userPickedTask && dd.focusedTaskId) {
+    const found = tasks.find((t) => t.task_id === dd.focusedTaskId);
+    if (found) return found;
+  }
+  const active = tasks.find((t) => ["IN_PROGRESS", "VERIFYING", "REVIEWING", "FUSED"].includes(t.status));
+  const next = active || tasks.find((t) => t.status === "AWAITING_HUMAN_REVIEW") || tasks.find((t) => t.status === "READY") || tasks[0];
+  dd.focusedTaskId = next?.task_id || "";
+  return next || null;
+}
+
+function buildTaskStreamModel(task, runInfo, cache) {
+  const data = cache?.data || null;
+  const nodes = data?.nodes?.length ? data.nodes : runInfo?.nodes || [];
+  let items = cache?.items?.length ? cache.items : mergeStreamItems([], nodes);
+  if (!items.length && data?.fallback_events?.length) {
+    items = data.fallback_events.slice(-20).map((ev, idx) => ({
+      id: `fb-${ev.event_id || idx}`,
+      sequence: ev.event_id || idx + 1,
+      kind: ev.event_type === "agent.command" ? "tool" : ev.event_type === "agent.warning" ? "stderr" : "message",
+      title: FALLBACK_EVENT_TITLES[ev.event_type] || "执行记录",
+      body: ev.message || "",
+      timestamp: ev.created_at || "",
+    }));
+  }
+  return {
+    selected: data || runInfo || (nodes.length ? { run_id: task.loopforge_run_id || "" } : null),
+    runId: data?.run_id || runInfo?.run_id || task.loopforge_run_id || "",
+    stepTitle: `${task.task_id} · ${task.title}`,
+    role: task.role || "coder",
+    pool: runInfo?.pool || "",
+    executor: nodes.find((n) => n.provider)?.provider || "",
+    model: nodes.find((n) => n.model)?.model || "",
+    runStatus: data?.run_status || runInfo?.run_status || (task.status === "FUSED" ? "failed" : ["APPROVED", "MERGED"].includes(task.status) ? "succeeded" : ["IN_PROGRESS", "VERIFYING", "REVIEWING"].includes(task.status) ? "running" : "pending"),
+    timing: data?.timing || {},
+    elapsedSec: runInfo?.elapsed_sec,
+    nodes,
+    items,
+    error: cache?.error || data?.error || "",
+    connection: data?.connection || (cache?.error ? "unavailable" : "online"),
+  };
+}
+
+function renderStepBuild(state, liveProgress) {
+  const tasks = state.tasks || [];
   const ms = liveProgress?.milestone_summary || null;
   const totalTasks = ms ? ms.tasks_total : tasks.length;
   const doneTasks = ms ? ms.tasks_done : tasks.filter((t) => ["APPROVED", "MERGED"].includes(t.status)).length;
   const activeCount = ms ? ms.tasks_active : tasks.filter((t) => ["IN_PROGRESS", "VERIFYING", "REVIEWING"].includes(t.status)).length;
-  const reviewCount = ms ? ms.tasks_review : tasks.filter((t) => t.status === "AWAITING_HUMAN_REVIEW").length;
-  const readyCount = ms ? ms.tasks_ready : tasks.filter((t) => t.status === "READY").length;
   const fusedCount = ms ? ms.tasks_fused : tasks.filter((t) => t.status === "FUSED").length;
   const pct = totalTasks > 0 ? Math.round((doneTasks * 100) / totalTasks) : 0;
-
-  const curMsId = ms?.current_milestone_id || milestones.find((m) => m.status !== "MERGED")?.milestone_id || "";
-  const curMsTitle = ms?.current_milestone_title || milestones.find((m) => m.milestone_id === curMsId)?.title || "";
   const schedOn = Boolean(liveProgress ? liveProgress.scheduler_running : state.scheduler_running);
   const autoResumable = Boolean(
     liveProgress?.auto_resumable || (!schedOn && ["APPROVED", "RUNNING", "STALLED"].includes(state.status) && totalTasks > doneTasks)
   );
-
-  let schedHtml = "";
-  if (schedOn) {
-    schedHtml = `<span class="vmc-sched-pill live"><i></i>调度自动追踪中</span>`;
-  } else if (state.status === "COMPLETED") {
-    schedHtml = `<span class="vmc-sched-pill done">全部交付完成 ✓</span>`;
-  } else if (autoResumable) {
-    schedHtml = `<span class="vmc-sched-pill paused">调度已暂停</span><button type="button" class="btn btn-primary btn-sm" data-vdd-resume="1">恢复自动追踪</button>`;
-  } else {
-    schedHtml = `<span class="vset-scope-badge">${esc(PROJECT_STATUS_CN[state.status] || state.status)}</span>`;
-  }
-
-  if (!tasks.length) {
-    return `${renderStageHeader(stage, schedHtml, "点击任务可逐层展开 SOP 节点与 AI 实时思考链 / 命令流")}
-      <div class="vdd-empty-stage">
-        <p>当前尚未拆解研发任务。完成需求输入并点击右上角「开始立项评审」后，任务将在此处按层级展开显示。</p>
-      </div>`;
-  }
-
   const runByTask = new Map((liveProgress?.active_runs || []).map((r) => [r.task_id, r]));
 
-  // Auto-expand active or fused tasks once unless the user explicitly collapsed them
-  for (const t of tasks) {
-    if (["IN_PROGRESS", "VERIFYING", "REVIEWING", "FUSED"].includes(t.status) && !dd.userToggledTasks.has(t.task_id)) {
-      dd.expandedTasks.add(t.task_id);
-      if (!dd.streamCache.has(t.task_id)) {
-        queueMicrotask(() => fetchTaskStream(t.task_id));
-      }
+  const focused = resolveFocusedTask(tasks);
+  if (focused) {
+    const cache = dd.streamCache.get(focused.task_id);
+    if (!cache) {
+      queueMicrotask(() => fetchTaskStream(focused.task_id));
     }
   }
 
-  const groups = new Map();
-  for (const t of tasks) {
-    const mid = t.milestone_id || "M1";
-    if (!groups.has(mid)) groups.set(mid, []);
-    groups.get(mid).push(t);
-  }
-  const msById = new Map(milestones.map((m) => [m.milestone_id, m]));
-  const tasksHtml = [...groups.entries()]
-    .map(([mid, list]) => {
-      const mObj = msById.get(mid);
-      const groupTitle = groups.size > 1 ? `<div class="vdd-group-head"><strong>${esc(mid)}${mObj ? ` · ${esc(mObj.title)}` : ""}</strong><span>${list.filter((x) => ["APPROVED", "MERGED"].includes(x.status)).length}/${list.length} 完成</span></div>` : "";
-      return `${groupTitle}<div class="vdd-task-list">${list.map((t) => renderTaskRowHtml(t, runByTask.get(t.task_id))).join("")}</div>`;
-    })
-    .join("");
-
-  return `
-    ${renderStageHeader(stage, schedHtml, curMsId ? `${curMsId} · ${curMsTitle} · 点击任意任务可逐层展开 SOP 节点与思考链` : "点击任意任务可逐层展开 SOP 节点与思考链")}
-    <div class="vdd-progress-strip">
-      <div class="vmc-progress-wrap">
-        <div class="vmc-progress-track" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100">
-          <div class="vmc-progress-fill" style="width:${pct}%"></div>
-        </div>
-        <span class="vmc-progress-pct">${pct}%</span>
-      </div>
-      <div class="vdd-stat-chips">
-        <span>已完成 <strong>${doneTasks}/${totalTasks}</strong></span>
-        <span class="${activeCount > 0 ? "is-accent" : ""}">执行中 <strong>${activeCount}</strong></span>
-        <span class="${reviewCount > 0 ? "is-warn" : ""}">待审查 <strong>${reviewCount}</strong></span>
-        <span>就绪排队 <strong>${readyCount}</strong></span>
-        ${fusedCount > 0 ? `<span class="is-err">异常熔断 <strong>${fusedCount}</strong></span>` : ""}
-      </div>
-    </div>
-    ${tasksHtml}
-  `;
-}
-
-function renderNextActionBanner(liveProgress, state) {
-  let na = liveProgress?.next_action;
-  if (!na) return "";
-  if (na.action_kind === "start_plan" && (state.specifications_enabled || state.mission_count)) {
-    na = {...na, label:"继续需求与交付", hint:"进入需求面板，确认待回答问题、执行条件和当前规格，再按审批流程继续。", action_kind:"continue_mission"};
-  }
-  const cls =
-    na.bucket === "waiting_approval"
-      ? "warn"
-      : na.bucket === "stalled"
-        ? "err"
-        : na.bucket === "completed"
-          ? "ok"
-          : na.bucket === "running"
-            ? "running"
-            : "";
-  const whoBadge = na.who === "human" ? "下一步由你操作" : na.who === "system" ? "系统执行中" : "已结束";
-  let cta = "";
-  if (na.action_kind === "continue_mission") {
-    cta = `<button type="button" class="btn btn-primary btn-sm" data-vdd-jump-view="council">继续需求交付</button>`;
-  } else if (na.action_kind === "approve_plan") {
-    cta = `<button type="button" class="btn btn-primary btn-sm" data-vdd-approve-start="1">批准并启动研发</button>`;
-  } else if (na.action_kind === "approve_gate" && na.run_id) {
-    cta = `<button type="button" class="btn btn-primary btn-sm" data-vdd-run="${esc(na.run_id)}">前往审批节点 ↗</button>`;
-  } else if (na.action_kind === "human_review" || na.action_kind === "merge_milestone") {
-    cta = `<button type="button" class="btn btn-primary btn-sm" data-vdd-jump-view="inbox">进入审查与交付 →</button>`;
-  } else if (na.action_kind === "resume_scheduler") {
-    cta = `<button type="button" class="btn btn-primary btn-sm" data-vdd-resume="1">恢复自动追踪</button>`;
-  }
-  return `<div class="vdd-next-banner ${cls}">
-    <div class="vdd-next-left">
-      <span class="vdd-next-who">${esc(whoBadge)}</span>
-      <strong>${esc(na.label || "")}</strong>
-      <span class="vdd-next-hint">${esc(na.hint || "")}</span>
-    </div>
-    ${cta ? `<div class="vdd-next-cta">${cta}</div>` : ""}
-  </div>`;
-}
-
-function renderStageHeader(stage, rightHtml, subtitle) {
-  const sIdx = stage._idx || 1;
-  return `<div class="vdd-stage-head">
-    <div>
-      <div class="vmc-eyebrow">当前展开阶段 · S${sIdx}</div>
-      <h3 class="vmc-title">${esc(stage.name || stage.id)}</h3>
-      <p class="vmc-sub">${esc(subtitle || "")}</p>
-    </div>
-    <div class="vmc-head-right">${rightHtml || ""}</div>
-  </div>`;
-}
-
-function renderRequirementsStage(stage, state) {
-  ensureStageExtraData("requirements");
-  const slices = dd.extraCache.slices;
-  const right = `<button type="button" class="btn btn-sm" data-vdd-open-wish="1">补充研发需求</button>
-    <button type="button" class="btn btn-sm" data-vdd-jump-view="council">打开规范文档中心 →</button>`;
-  let body = `<div class="vdd-empty-inline">正在读取需求切片…</div>`;
-  if (slices !== null) {
-    body = slices.length
-      ? `<div class="vdd-task-list">${slices
-          .map(
-            (s) => `<details class="vdd-simple-acc">
-              <summary><strong>${esc(s.slice_id)}</strong> · ${esc(s.heading_path)} <span class="vdd-meta-chip">${s.char_count} 字</span></summary>
-              <div class="vdd-simple-body"><p class="muted">${esc(s.summary || "")}</p><pre class="vst-code">${esc(s.content || "")}</pre></div>
-            </details>`
-          )
-          .join("")}</div>`
-      : `<div class="vdd-empty-stage"><p>尚无需求切片。点击右上角「补充研发需求」或从项目启动台上传规格文档。</p></div>`;
-  }
-  return `${renderStageHeader(stage, right, `已摄入 ${state.slices ?? state.slices_count ?? 0} 段原始需求与规格切片`)} ${body}`;
-}
-
-function renderArchitectureStage(stage, state) {
-  ensureStageExtraData(stage.id);
-  const council = dd.extraCache.council;
-  const plan = dd.extraCache.plan;
-  const right = `<button type="button" class="btn btn-sm" data-vdd-jump-view="council">进入架构圆桌与文档中心 →</button>`;
-  const msgs = council?.messages || [];
-  const adrs = council?.consensus?.adrs || [];
-  let body = "";
-  if (council === null) {
-    body = `<div class="vdd-empty-inline">正在读取架构圆桌纪要与蓝图…</div>`;
+  let focusHtml = "";
+  let focusHeaderTools = "";
+  let focusMetaChecks = "";
+  if (!focused) {
+    focusHtml = `<div class="v5-empty-well">尚无已发布的研发工作包。完成方案确认后，工作包将在此进入开发与验证。<div class="v5-action-row"><button type="button" class="btn btn-primary" data-v5-goto="plan">前往第 3 步确认方案</button></div></div>`;
+    focusMetaChecks = renderCheckItem("调度状态", "等待工作包", "idle");
   } else {
-    const msgsHtml = msgs.length
-      ? msgs
-          .map(
-            (m) => `<details class="vdd-simple-acc">
-              <summary>
-                <strong>${esc(SPEAKER_CN[m.speaker_role] || m.speaker_name || m.speaker_role)}</strong>
-                <span>${esc(m.headline || "")}</span>
-                <span class="vdd-meta-chip">${esc(m.harness || "")}</span>
-              </summary>
-              <div class="vdd-simple-body"><pre class="vst-code">${esc(typeof m.body === "string" ? m.body : JSON.stringify(m.body, null, 2))}</pre></div>
-            </details>`
-          )
-          .join("")
-      : `<div class="vdd-empty-stage"><p>尚未发起架构评审圆桌。点击顶栏「开始立项评审」即可自动启动多角色架构讨论与蓝图拆解。</p></div>`;
-    const adrHtml = adrs.length
-      ? `<div class="vdd-group-head"><strong>已签发 ADR 架构决策</strong><span>${adrs.length} 条</span></div>
-         <div class="vdd-task-list">${adrs
-           .map(
-             (a) => `<details class="vdd-simple-acc">
-               <summary><strong>${esc(a.id || "ADR")}</strong> · ${esc(a.title || "")}</summary>
-               <div class="vdd-simple-body"><p>${esc(a.decision || "")}</p>${a.rationale ? `<p class="muted">依据：${esc(a.rationale)}</p>` : ""}</div>
-             </details>`
-           )
-           .join("")}</div>`
-      : "";
-    const summaryLine = plan?.plan?.summary || state.plan_summary || "";
-    body = `${summaryLine ? `<div class="vdd-spec-box"><strong>蓝图摘要：</strong>${esc(summaryLine)}</div>` : ""}
-      <div class="vdd-task-list">${msgsHtml}</div>${adrHtml}`;
+    const runInfo = runByTask.get(focused.task_id);
+    const cache = dd.streamCache.get(focused.task_id);
+    const canRetry = Boolean(runInfo?.stalled || focused.status === "FUSED" || runInfo?.run_status === "failed" || runInfo?.run_status === "cancelled");
+    const taskStateBadge =
+      focused.status === "FUSED" || runInfo?.stalled
+        ? DISPLAY_STATES.EXECUTION_FAILED
+        : ["APPROVED", "MERGED"].includes(focused.status)
+          ? DISPLAY_STATES.DONE
+          : focused.status === "AWAITING_HUMAN_REVIEW"
+            ? DISPLAY_STATES.WAITING_DECISION
+            : ["IN_PROGRESS", "VERIFYING", "REVIEWING"].includes(focused.status)
+              ? DISPLAY_STATES.RUNNING
+              : { key: "WAITING_DECISION", label: TASK_STATUS_CN[focused.status] || focused.status, tone: "waiting" };
+
+    focusHeaderTools = `<div class="v5-focus-actions">
+      ${canRetry ? `<button type="button" class="btn btn-primary btn-sm" data-vdd-restart="${esc(focused.task_id)}">重试此任务</button>` : ""}
+      <button type="button" class="btn btn-sm" data-vdd-refresh-stream="${esc(focused.task_id)}">刷新流</button>
+      <button type="button" class="btn btn-sm" data-vdd-drawer="${esc(focused.task_id)}" data-vdd-tab="diff">代码 Diff</button>
+      <button type="button" class="btn btn-sm" data-vdd-drawer="${esc(focused.task_id)}" data-vdd-tab="verify">质量门禁</button>
+    </div>`;
+
+    const streamModel = buildTaskStreamModel(focused, runInfo, cache);
+    const streamHtml = renderExecutionStreamHtml(streamModel, {
+      detailsId: `v5-task-details-${focused.task_id}`,
+      expanded: dd.taskStreamExpanded.has(focused.task_id),
+      hideStageHeader: true,
+      emptyText: cache?.loading ? "正在连接实时执行流…" : "该任务尚未开始执行，派发后将实时展示三层执行流。",
+    });
+
+    const stallAlert = runInfo?.stalled
+      ? `<div class="v5-alert tone-exhausted"><strong>异常提醒：</strong>${esc(runInfo.stalled_reason || "当前任务长时间无进展")}</div>`
+      : focused.failure_reason
+        ? `<div class="v5-alert tone-failed"><strong>失败原因：</strong>${esc(focused.failure_reason)}</div>`
+        : "";
+
+    focusHtml = `
+      <div class="v5-progress-bar-wrap">
+        <div class="v5-progress-track"><div class="v5-progress-fill" style="width:${pct}%"></div></div>
+        <span class="v5-progress-meta">已完成 ${doneTasks}/${totalTasks} · 执行中 ${activeCount}${fusedCount ? ` · 异常 ${fusedCount}` : ""}</span>
+      </div>
+      <div class="v5-focus-head">
+        <div class="v5-focus-id">
+          <span class="vmc-task-code">${esc(focused.task_id)}</span>
+          <h3>${esc(focused.title)}</h3>
+          ${renderDisplayStateBadge(taskStateBadge)}
+        </div>
+      </div>
+      ${stallAlert}
+      <div id="v5-focus-stream-host">${streamHtml}</div>
+    `;
+
+    const pathChips = (focused.allowed_paths || []).length
+      ? `<div class="v5-path-list">${focused.allowed_paths.map((p) => `<code class="v5-path-chip">${esc(p)}</code>`).join("")}</div>`
+      : `<span class="muted">未限定</span>`;
+    const cmds = (focused.verify_cmds || []).join(" && ") || "默认验收";
+    const criteria = (focused.acceptance_criteria || []).slice(0, 4);
+    focusMetaChecks = `
+      <div class="v5-check-list">
+        ${renderCheckItem("调度器", schedOn ? "自动追踪中" : autoResumable ? "已暂停" : state.status === "COMPLETED" ? "全部完成" : "待命", schedOn ? "running" : autoResumable ? "waiting" : "done")}
+        ${renderCheckItem("执行池", runInfo?.pool ? POOL_LABELS[runInfo.pool] || runInfo.pool : POOL_LABELS[state.settings?.execution_pool] || "自动", "idle")}
+        ${renderCheckItem("耗时", fmtDurationSec(runInfo?.elapsed_sec) || "未上报", "idle")}
+      </div>
+      <div class="v5-well v5-task-spec-well">
+        <div class="v5-spec-group"><span class="v5-well-label">允许范围</span>${pathChips}</div>
+        <div class="v5-spec-group"><span class="v5-well-label">验证命令</span><code class="v5-cmd-block">${esc(cmds)}</code></div>
+        ${criteria.length ? `<ul class="v5-bento-list">${criteria.map((c) => `<li>${esc(c)}</li>`).join("")}</ul>` : ""}
+      </div>
+      ${autoResumable ? `<div class="v5-action-row"><button type="button" class="btn btn-primary btn-sm" data-vdd-resume="1">恢复自动调度</button></div>` : ""}
+    `;
   }
-  return `${renderStageHeader(stage, right, `圆桌发言 ${state.council_count || 0} 条 · 研发组 ${(state.squads || []).length} 个 · 里程碑 ${(state.milestones || []).length} 个`)} ${body}`;
-}
 
-function renderReviewStage(stage, state, liveProgress) {
-  const tasks = state.tasks || [];
-  const reviewTasks = tasks.filter((t) => ["AWAITING_HUMAN_REVIEW", "REVIEWING", "APPROVED", "MERGED"].includes(t.status));
-  const runByTask = new Map((liveProgress?.active_runs || []).map((r) => [r.task_id, r]));
-  const right = `<button type="button" class="btn btn-sm btn-primary" data-vdd-jump-view="inbox">打开审查与交付工作台 →</button>`;
-  const body = reviewTasks.length
-    ? `<div class="vdd-task-list">${reviewTasks.map((t) => renderTaskRowHtml(t, runByTask.get(t.task_id))).join("")}</div>`
-    : `<div class="vdd-empty-stage"><p>当前暂无进入审查阶段的任务。编码与自测通过后，任务将自动流转至此进行独立 AI 审查或人工 Code Review。</p></div>`;
-  return `${renderStageHeader(stage, right, `代码审查策略：${state.settings?.review_policy || "off"} · 点击任务可查看审查记录与代码 Diff`)} ${body}`;
-}
-
-function renderDeliveryStage(stage, state) {
-  const milestones = state.milestones || [];
-  const tasks = state.tasks || [];
-  const right = `<button type="button" class="btn btn-sm btn-primary" data-vdd-jump-view="inbox">打开交付与合入中心 →</button>`;
-  const body = milestones.length
-    ? `<div class="vdd-task-list">${milestones
-        .map((m) => {
-          const mTasks = tasks.filter((t) => t.milestone_id === m.milestone_id);
-          const done = mTasks.filter((t) => ["APPROVED", "MERGED"].includes(t.status)).length;
-          return `<details class="vdd-simple-acc" ${m.status === "AWAITING_MERGE" ? "open" : ""}>
-            <summary>
-              <strong>${esc(m.milestone_id)} · ${esc(m.title)}</strong>
-              <span class="vdd-meta-chip">${done}/${mTasks.length} 任务通过</span>
-              <span class="status-pill ${esc(m.status)}">${esc(m.status)}</span>
-            </summary>
-            <div class="vdd-simple-body">
-              <p>${esc(m.goal || "")}</p>
-              ${m.integration_cmd ? `<p class="muted">集成验收命令：<code>${esc(m.integration_cmd)}</code></p>` : ""}
-            </div>
-          </details>`;
+  const queueHtml = tasks.length
+    ? `<div class="v5-queue-list">${tasks
+        .map((t) => {
+          const runInfo = runByTask.get(t.task_id);
+          const selected = focused && focused.task_id === t.task_id;
+          const tone =
+            t.status === "FUSED" || runInfo?.stalled
+              ? "failed"
+              : ["APPROVED", "MERGED"].includes(t.status)
+                ? "done"
+                : ["IN_PROGRESS", "VERIFYING", "REVIEWING"].includes(t.status)
+                  ? "running"
+                  : t.status === "AWAITING_HUMAN_REVIEW"
+                    ? "waiting"
+                    : "idle";
+          return `<button type="button" class="v5-queue-item ${selected ? "is-selected" : ""}" data-v5-focus-task="${esc(t.task_id)}">
+            <span class="v5-check-dot tone-${tone}"></span>
+            <span class="v5-queue-code">${esc(t.task_id)}</span>
+            <span class="v5-queue-title">${esc(t.title)}</span>
+            <span class="v5-queue-st tone-${tone}">${esc(TASK_STATUS_CN[t.status] || t.status)}</span>
+          </button>`;
         })
         .join("")}</div>`
-    : `<div class="vdd-empty-stage"><p>尚无里程碑交付计划。</p></div>`;
-  return `${renderStageHeader(stage, right, `共 ${milestones.length} 个里程碑，已合入 ${milestones.filter((m) => m.status === "MERGED").length} 个`)} ${body}`;
+    : `<div class="v5-empty-inline">暂无工作包队列</div>`;
+
+  return `<div class="v5-grid">
+    <section class="v5-hero-card">
+      <header class="v5-hero-head">
+        <div class="v5-hero-title-wrap">
+          <span class="v5-hero-step">04</span>
+          <h2>开发与验证</h2>
+        </div>
+        ${focusHeaderTools}
+      </header>
+      ${focusHtml}
+    </section>
+    <aside class="v5-side-stack">
+      <section class="v5-side-card">
+        <div class="v5-side-head"><h3>工作包队列（${tasks.length}）</h3></div>
+        ${queueHtml}
+      </section>
+      <section class="v5-side-card">
+        <div class="v5-side-head"><h3>本步交付物与检查点</h3></div>
+        ${focusMetaChecks}
+      </section>
+    </aside>
+  </div>`;
+}
+
+function renderStepDeliver(state) {
+  const milestones = state.milestones || [];
+  const tasks = state.tasks || [];
+  const reviewTasks = tasks.filter((t) => t.status === "AWAITING_HUMAN_REVIEW");
+  const doneCount = tasks.filter((t) => ["APPROVED", "MERGED"].includes(t.status)).length;
+  const mergedCount = milestones.filter((m) => m.status === "MERGED").length;
+
+  const reviewHtml = reviewTasks.length
+    ? `<div class="v5-section">
+        <div class="v5-section-title">待人工审查（${reviewTasks.length}）</div>
+        <div class="v5-bento-grid">${reviewTasks
+          .map(
+            (t) => `<article class="v5-bento-card">
+              <div class="v5-bento-head"><span class="vmc-task-code">${esc(t.task_id)}</span><span class="tag warn">待审查</span></div>
+              <h4 class="v5-bento-title">${esc(t.title)}</h4>
+              <div class="v5-action-row">
+                <button type="button" class="btn btn-primary btn-sm" data-vdd-drawer="${esc(t.task_id)}" data-vdd-tab="diff">查看代码 Diff</button>
+                <button type="button" class="btn btn-sm" data-vdd-jump-view="inbox">进入行级审查</button>
+              </div>
+            </article>`
+          )
+          .join("")}</div>
+      </div>`
+    : "";
+
+  const msHtml = milestones.length
+    ? `<div class="v5-section">
+        <div class="v5-section-title">里程碑验收与成品交付</div>
+        <div class="v5-bento-grid">${milestones
+          .map((m) => {
+            const mTasks = tasks.filter((t) => t.milestone_id === m.milestone_id);
+            const mDone = mTasks.filter((t) => ["APPROVED", "MERGED"].includes(t.status)).length;
+            const ciTag = m.ci_status ? `<span class="tag ${m.ci_status === "SUCCESS" ? "ok" : m.ci_status === "FAILURE" ? "warn" : ""}">CI ${esc(m.ci_status)}</span>` : "";
+            return `<article class="v5-bento-card">
+              <div class="v5-bento-head">
+                <span class="v5-bento-idx">${esc(m.milestone_id)}</span>
+                <div class="btn-group">${ciTag}<span class="status-pill ${esc(m.status)}">${esc(MILESTONE_STATUS_CN[m.status] || m.status)}</span></div>
+              </div>
+              <h4 class="v5-bento-title">${esc(m.title)}</h4>
+              <p class="muted">${esc(m.goal || "")}</p>
+              <div class="v5-bento-meta">
+                <div class="v5-bento-meta-row"><span>任务通过</span><strong>${mDone}/${mTasks.length}</strong></div>
+                ${m.delivery_branch ? `<div class="v5-bento-meta-row"><span>交付分支</span><code>${esc(m.delivery_branch)}</code></div>` : ""}
+              </div>
+              <div class="v5-action-row">
+                ${m.status === "AWAITING_MERGE" ? `<button type="button" class="btn btn-primary btn-sm" data-v5-merge="${esc(m.milestone_id)}">确认验收并交付</button>` : ""}
+                ${m.status === "MERGED" && state.settings?.collaboration_mode === "files" ? `<a class="btn btn-primary btn-sm" download href="/vernal-api/milestones/${encodeURIComponent(m.milestone_id)}/files.zip${projectQuerySuffix("?")}">下载成品包 (ZIP)</a>` : ""}
+                ${m.status === "MERGED" && m.preview_entry ? `<a class="btn btn-sm" target="_blank" rel="noopener" href="/vernal-api/preview/${encodeURIComponent(state.project_key)}/${encodeURIComponent(m.milestone_id)}/${m.preview_entry.split("/").map(encodeURIComponent).join("/")}">沙箱预览</a>` : ""}
+                <button type="button" class="btn btn-sm" data-vdd-jump-view="inbox">完整审查与交付台</button>
+              </div>
+            </article>`;
+          })
+          .join("")}</div>
+      </div>`
+    : `<div class="v5-empty-well">尚无进入验收阶段的里程碑。开发与验证全部通过后，交付成品将汇总于此。</div>`;
+
+  const sideChecks = [
+    renderCheckItem("工作包通过", `${doneCount}/${tasks.length}`, tasks.length && doneCount === tasks.length ? "done" : "idle"),
+    renderCheckItem("人工代码审查", reviewTasks.length ? `${reviewTasks.length} 项待审` : "无待审项", reviewTasks.length ? "waiting" : "done"),
+    renderCheckItem("里程碑交付", `${mergedCount}/${milestones.length} 已合入`, milestones.length && mergedCount === milestones.length ? "done" : "idle"),
+  ].join("");
+
+  return `<div class="v5-grid">
+    <section class="v5-hero-card">
+      <header class="v5-hero-head">
+        <div class="v5-hero-title-wrap">
+          <span class="v5-hero-step">05</span>
+          <h2>验收交付</h2>
+          ${state.status === "COMPLETED" ? renderDisplayStateBadge(DISPLAY_STATES.DONE) : ""}
+        </div>
+      </header>
+      ${reviewHtml}
+      ${msHtml}
+    </section>
+    <aside class="v5-side-stack">
+      <section class="v5-side-card">
+        <div class="v5-side-head"><h3>交付检查点</h3></div>
+        <div class="v5-check-list">${sideChecks}</div>
+      </section>
+      <section class="v5-side-card">
+        <div class="v5-side-head"><h3>完整评审工作台</h3></div>
+        <p class="vset-caption">需要逐行 Diff 评论、CI 日志明细或历史交付归档时，可打开审查与交付页。</p>
+        <div class="v5-action-row"><button type="button" class="btn btn-sm" data-vdd-jump-view="inbox">打开审查与交付页 →</button></div>
+      </section>
+    </aside>
+  </div>`;
 }
 
 function renderCurrent() {
@@ -729,149 +976,418 @@ export function renderStageDrilldown(state, liveProgress, opts = {}) {
   dd.lastLive = liveProgress;
   dd.opts = { ...dd.opts, ...opts };
 
+  const pid = getActiveProjectId();
+  if (pid !== dd.projectId) {
+    resetDrilldownProject();
+    dd.lastState = state;
+    dd.lastLive = liveProgress;
+    dd.opts = opts;
+  }
+
   const card = $("stage-drilldown-card");
   if (!card) return;
   if (!state || state.workspace_initialized === false) {
     card.hidden = true;
+    const stepper = $("pipeline-stepper");
+    if (stepper) stepper.hidden = true;
     return;
   }
   card.hidden = false;
 
-  const stages = (dd.processData?.stages || []).map((s, idx) => ({ ...s, _idx: idx + 1 }));
-  if (!dd.selectedStageId || (stages.length && !stages.some((s) => s.id === dd.selectedStageId))) {
-    dd.selectedStageId = resolveDefaultStage(state, dd.processData);
+  ensureSpecData();
+  const mission = currentMission();
+  const featObj = currentFeatureRecord(mission);
+
+  if (!dd.selectedStepId || !dd.userPinnedStep) {
+    dd.selectedStepId = resolveDefaultStep(state, dd.processData, mission);
   }
-  syncStepperSelection();
 
-  const stageObj = stages.find((s) => s.id === dd.selectedStageId) || {
-    id: dd.selectedStageId || "implementation",
-    name: "AI 辅助编码与实时执行",
-    _idx: 4,
-  };
+  renderFiveStepSpine($("pipeline-stepper"), {
+    processData: dd.processData,
+    state,
+    mission,
+    selectedStepId: dd.selectedStepId,
+    onSelect: (stepId) => selectStage(stepId, { userInitiated: true }),
+  });
 
-  let html = "";
-  if (stageObj.id === "requirements") {
-    html = renderRequirementsStage(stageObj, state);
-  } else if (stageObj.id === "architecture" || stageObj.id === "detailed_design") {
-    html = renderArchitectureStage(stageObj, state);
-  } else if (stageObj.id === "code_review") {
-    html = renderReviewStage(stageObj, state, liveProgress);
-  } else if (stageObj.id === "integration_delivery") {
-    html = renderDeliveryStage(stageObj, state);
+  // 避免后台轮询在用户正在输入目标/补充说明/核验依据时重建 DOM 抢夺焦点
+  const activeEl = typeof document !== "undefined" ? document.activeElement : null;
+  if (
+    activeEl &&
+    card.contains?.(activeEl) &&
+    ["INPUT", "TEXTAREA", "SELECT"].includes(activeEl.tagName)
+  ) {
+    return;
+  }
+
+  if (dd.selectedStepId === "define") {
+    card.innerHTML = renderStepDefine(state, mission, featObj);
+  } else if (dd.selectedStepId === "spec") {
+    card.innerHTML = renderStepSpec(state, mission, featObj);
+  } else if (dd.selectedStepId === "plan") {
+    card.innerHTML = renderStepPlan(state, mission, featObj);
+  } else if (dd.selectedStepId === "deliver") {
+    card.innerHTML = renderStepDeliver(state);
   } else {
-    html = renderImplementationStage(stageObj, state, liveProgress);
+    card.innerHTML = renderStepBuild(state, liveProgress);
   }
 
-  card.innerHTML = renderNextActionBanner(liveProgress, state) + html;
-
-  card.querySelector("[data-vdd-approve-start]")?.addEventListener("click", async (e) => {
-    const b = e.currentTarget;
-    b.disabled = true;
-    try {
-      await api("/vernal-api/plan/approve", { method: "POST", body: JSON.stringify({ actor: localStorage.getItem("autodev_actor") || "owner" }) });
-      await api("/vernal-api/scheduler/start", { method: "POST" });
-      toast("立项蓝图已批准，研发流水线已启动");
+  // Mount unified 3-layer execution stream on planning steps
+  if (mission && ["define", "spec", "plan"].includes(dd.selectedStepId)) {
+    mountMissionExecution(mission.feature_id, async () => {
+      ensureSpecData({ force: true });
       await dd.opts.onRefresh?.();
-    } catch (err) {
-      toast(`操作失败：${err.message}`);
-    } finally {
-      b.disabled = false;
-    }
-  });
-
-  // Bind interactions
-  card.querySelectorAll("[data-vdd-task]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const tid = btn.dataset.vddTask;
-      dd.userToggledTasks.add(tid);
-      if (dd.expandedTasks.has(tid)) {
-        dd.expandedTasks.delete(tid);
-      } else {
-        dd.expandedTasks.add(tid);
-        fetchTaskStream(tid);
-      }
-      renderCurrent();
     });
-  });
+    pollMissionExecution();
+  }
 
-  card.querySelectorAll("[data-vdd-node]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const nKey = btn.dataset.vddNode;
-      dd.userToggledNodes.add(nKey);
-      if (dd.expandedNodes.has(nKey)) dd.expandedNodes.delete(nKey);
-      else dd.expandedNodes.add(nKey);
-      renderCurrent();
-    });
-  });
+  bindInteractions(card, state, mission);
+}
 
-  card.querySelectorAll("[data-vdd-sys]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const nKey = btn.dataset.vddSys;
-      if (dd.showPlatformNodes.has(nKey)) dd.showPlatformNodes.delete(nKey);
-      else dd.showPlatformNodes.add(nKey);
-      renderCurrent();
-    });
-  });
-
-  card.querySelectorAll("[data-vdd-refresh-stream]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      fetchTaskStream(btn.dataset.vddRefreshStream, { force: true });
-    });
-  });
-
-  card.querySelectorAll("[data-vdd-drawer]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      dd.opts.onOpenTask?.(btn.dataset.vddDrawer, btn.dataset.vddTab || "diff");
-    });
-  });
-
-  card.querySelectorAll("[data-vdd-run]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      document.dispatchEvent(new CustomEvent("vernal-jump-native", { detail: { view: "runs", runId: btn.dataset.vddRun } }));
-    });
-  });
-
-  card.querySelectorAll("[data-vdd-jump-view]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      dd.opts.onSwitchView?.(btn.dataset.vddJumpView);
-    });
-  });
-
-  card.querySelector("[data-vdd-open-wish]")?.addEventListener("click", () => {
-    const wf = $("wish-form");
-    if (wf) wf.hidden = false;
-  });
-
-  card.querySelector("[data-vdd-resume]")?.addEventListener("click", async (e) => {
-    const btn = e.currentTarget;
+function bindInteractions(card, state, mission) {
+  const runAction = (fn) => async (ev) => {
+    const btn = ev.currentTarget;
+    if (!btn || btn.disabled) return;
     btn.disabled = true;
     try {
-      await api("/vernal-api/scheduler/start", { method: "POST" });
-      toast("已恢复自动调度与实时进度追踪");
-      await dd.opts.onRefresh?.();
+      await fn();
     } catch (err) {
-      toast(`恢复失败：${err.message}`);
+      toast(err.message);
     } finally {
       btn.disabled = false;
     }
+  };
+
+  // Step jump buttons
+  card.querySelectorAll("[data-v5-goto]").forEach((btn) => {
+    btn.addEventListener("click", () => selectStage(btn.dataset.v5Goto, { userInitiated: true }));
   });
 
+  // Mission switcher & creation
+  $("v5-mission-select")?.addEventListener("change", (ev) => {
+    const val = ev.target.value;
+    if (val === "__new__") {
+      dd.creatingMission = true;
+      dd.editingBrief = false;
+    } else {
+      dd.creatingMission = false;
+      dd.editingBrief = false;
+      dd.selectedFeatureId = val;
+    }
+    dd.answerDrafts.clear();
+    renderCurrent();
+  });
+
+  $("v5-new-mission")?.addEventListener("click", () => {
+    dd.creatingMission = true;
+    dd.editingBrief = false;
+    dd.goalDraft = "";
+    renderCurrent();
+  });
+
+  $("v5-edit-brief")?.addEventListener("click", () => {
+    dd.editingBrief = true;
+    dd.goalDraft = mission?.brief || "";
+    renderCurrent();
+  });
+
+  $("v5-goal-cancel")?.addEventListener("click", () => {
+    dd.creatingMission = false;
+    dd.editingBrief = false;
+    renderCurrent();
+  });
+
+  $("v5-goal-input")?.addEventListener("input", (ev) => {
+    dd.goalDraft = ev.target.value;
+  });
+
+  $("v5-goal-submit")?.addEventListener(
+    "click",
+    runAction(async () => {
+      const brief = ($("v5-goal-input")?.value || "").trim();
+      if (!brief) throw new Error("请先填写研发目标");
+      const fid = dd.editingBrief && mission ? mission.feature_id : "feature-" + Date.now().toString(36);
+      const expectedRev = dd.editingBrief && mission ? mission.revision : 0;
+      const saved = await api("/vernal-api/missions", {
+        method: "POST",
+        body: JSON.stringify({ feature_id: fid, brief, intent: "feature", expected_revision: expectedRev }),
+      });
+      dd.selectedFeatureId = saved.feature_id;
+      dd.creatingMission = false;
+      dd.editingBrief = false;
+      dd.goalDraft = "";
+      const res = await api(`/vernal-api/missions/${encodeURIComponent(saved.feature_id)}/continue`, {
+        method: "POST",
+        body: JSON.stringify({ expected_revision: saved.revision }),
+      });
+      dd.preflightEvidence = res.preflight || null;
+      dd.userPinnedStep = false;
+      ensureSpecData({ force: true });
+      await dd.opts.onRefresh?.();
+    })
+  );
+
+  // Decision option cards & inputs
+  bindOptionCardClicks(card, {
+    onSelect: (qid, val) => {
+      dd.answerDrafts.set(qid, { answer: val, supplement: $("v5-supplement-" + qid)?.value || "" });
+    },
+  });
+
+  card.querySelectorAll("[data-question],[data-supplement]").forEach((el) => {
+    el.addEventListener("input", () => {
+      const qid = Number(el.dataset.question || el.dataset.supplement);
+      dd.answerDrafts.set(qid, {
+        answer: $("v5-answer-" + qid)?.value || "",
+        supplement: $("v5-supplement-" + qid)?.value || "",
+      });
+    });
+  });
+
+  const submitAnswers = async (questions) => {
+    if (!mission) return;
+    const answers = questions.map((q) => {
+      const answer = $("v5-answer-" + q.clarify_id)?.value || "";
+      const supplement = $("v5-supplement-" + q.clarify_id)?.value || "";
+      if (!answer.trim()) throw new Error("请先回答：" + q.question);
+      if (codepointLength(answer) > 10000 || codepointLength(supplement) > 10000) {
+        throw new Error("回答和补充说明各不能超过 10000 字");
+      }
+      return { clarify_id: q.clarify_id, answer, supplement };
+    });
+    const res = await api(`/vernal-api/missions/${encodeURIComponent(mission.feature_id)}/answers`, {
+      method: "POST",
+      body: JSON.stringify({ expected_rev_id: mission.spec_rev_id, answers }),
+    });
+    dd.preflightEvidence = res.preflight || null;
+    dd.answerDrafts.clear();
+    dd.userPinnedStep = false;
+    toast(res.continuation_error ? "回答已保存，后续步骤待触发：" + res.continuation_error : "决策已保存并继续推进");
+    ensureSpecData({ force: true });
+    await dd.opts.onRefresh?.();
+  };
+
+  $("v5-submit-answers")?.addEventListener(
+    "click",
+    runAction(async () => {
+      const blocking = (mission?.questions || []).filter((q) => q.status === "OPEN" && q.severity === "BLOCKING");
+      await submitAnswers(blocking);
+    })
+  );
+
+  card.querySelectorAll("[data-default-save]").forEach((btn) => {
+    btn.addEventListener(
+      "click",
+      runAction(async () => {
+        const qid = Number(btn.dataset.defaultSave);
+        const target = (mission?.questions || []).filter((q) => q.clarify_id === qid);
+        await submitAnswers(target);
+      })
+    );
+  });
+
+  // Prerequisites
+  card.querySelectorAll("[data-v5-prereq]").forEach((inp) => {
+    inp.addEventListener("input", () => dd.prereqDrafts.set(inp.dataset.v5Prereq, inp.value));
+  });
+  card.querySelectorAll("[data-v5-prereq-save]").forEach((btn) => {
+    btn.addEventListener(
+      "click",
+      runAction(async () => {
+        if (!mission) return;
+        const key = btn.dataset.v5PrereqSave;
+        const val = card.querySelector(`[data-v5-prereq="${key}"]`)?.value || "";
+        await api(`/vernal-api/missions/${encodeURIComponent(mission.feature_id)}/prerequisites`, {
+          method: "POST",
+          body: JSON.stringify({ expected_revision: mission.revision, key, evidence: val }),
+        });
+        dd.prereqDrafts.delete(key);
+        toast("前置条件核验已保存");
+        ensureSpecData({ force: true });
+        await dd.opts.onRefresh?.();
+      })
+    );
+  });
+
+  // Continue / retry_failed / recover / publish / convert profile
+  const doContinue = async (retryFailed) => {
+    if (!mission) return;
+    const payload = retryFailed
+      ? { expected_revision: mission.revision, retry_failed: true }
+      : { expected_revision: mission.revision };
+    const res = await api(`/vernal-api/missions/${encodeURIComponent(mission.feature_id)}/continue`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    dd.preflightEvidence = res.preflight || null;
+    dd.userPinnedStep = false;
+    ensureSpecData({ force: true });
+    await dd.opts.onRefresh?.();
+  };
+
+  $("v5-continue")?.addEventListener("click", runAction(() => doContinue(false)));
+  $("v5-retry-failed")?.addEventListener("click", runAction(() => doContinue(true)));
+
+  $("v5-recover")?.addEventListener(
+    "click",
+    runAction(async () => {
+      await api("/vernal-api/missions/recover", { method: "POST", body: "{}" });
+      toast("已触发执行状态核对");
+      ensureSpecData({ force: true });
+      await dd.opts.onRefresh?.();
+    })
+  );
+
+  $("v5-publish-packages")?.addEventListener(
+    "click",
+    runAction(async () => {
+      if (!mission?.packages?.length) return;
+      await api(`/vernal-api/specifications/${encodeURIComponent(mission.feature_id)}/publish`, {
+        method: "POST",
+        body: JSON.stringify({ expected_hashes: mission.packages.map((p) => p.compiled_task_hash) }),
+      });
+      toast("工作包已冻结入库");
+      dd.userPinnedStep = false;
+      ensureSpecData({ force: true });
+      await dd.opts.onRefresh?.();
+    })
+  );
+
+  $("v5-convert-profile")?.addEventListener(
+    "click",
+    runAction(async () => {
+      const ca = mission?.config_alignment;
+      if (!mission || !ca?.can_convert_to_recommended) return;
+      await api(`/vernal-api/missions/${encodeURIComponent(mission.feature_id)}/convert-profile`, {
+        method: "POST",
+        body: JSON.stringify({
+          expected_revision: mission.revision,
+          target_preset: ca.recommended_preset,
+          target_process: ca.recommended_process,
+          reason: "负责人确认切换至推荐配置",
+        }),
+      });
+      toast("已切换至推荐配置");
+      ensureSpecData({ force: true });
+      await dd.opts.onRefresh?.();
+    })
+  );
+
+  // Inline gate decisions in Step 2
+  const decideGate = async (btn, decision) => {
+    const recId = Number(btn.dataset.v5GatePass || btn.dataset.v5GateWaive || btn.dataset.v5GateReject);
+    const comment = $("v5-gate-comment")?.value?.trim() || "";
+    if ((decision === "waive" || decision === "reject") && !comment) {
+      throw new Error("请填写原因后再提交");
+    }
+    const res = await api(`/vernal-api/gates/${recId}/decide`, {
+      method: "POST",
+      body: JSON.stringify({
+        decision,
+        comment,
+        expected_round: Number(btn.dataset.gateRound || 0),
+        expected_sha: btn.dataset.gateSha || "",
+        actor: actorName(),
+      }),
+    });
+    toast(
+      decision === "pass"
+        ? (res.frozen_task_ids || []).length
+          ? "规格已批准，单包交付已启动"
+          : "规格已批准放行"
+        : decision === "waive"
+          ? "已记录豁免放行"
+          : "已驳回并等待修订"
+    );
+    dd.userPinnedStep = false;
+    ensureSpecData({ force: true });
+    await dd.opts.onRefresh?.();
+  };
+
+  card.querySelectorAll("[data-v5-gate-pass]").forEach((b) => b.addEventListener("click", runAction(() => decideGate(b, "pass"))));
+  card.querySelectorAll("[data-v5-gate-waive]").forEach((b) => b.addEventListener("click", runAction(() => decideGate(b, "waive"))));
+  card.querySelectorAll("[data-v5-gate-reject]").forEach((b) => b.addEventListener("click", runAction(() => decideGate(b, "reject"))));
+
+  // Step 3 legacy approve & start
+  card.querySelector("[data-vdd-approve-start]")?.addEventListener(
+    "click",
+    runAction(async () => {
+      await api("/vernal-api/plan/approve", { method: "POST", body: JSON.stringify({ actor: actorName() }) });
+      await api("/vernal-api/scheduler/start", { method: "POST" });
+      toast("方案已批准，研发已启动");
+      dd.userPinnedStep = false;
+      await dd.opts.onRefresh?.();
+    })
+  );
+
+  // Step 4 Focus + Queue bindings
+  card.querySelectorAll("[data-v5-focus-task]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      dd.focusedTaskId = btn.dataset.v5FocusTask;
+      dd.userPickedTask = true;
+      fetchTaskStream(dd.focusedTaskId, { force: true });
+      renderCurrent();
+    });
+  });
+
+  if (dd.focusedTaskId) {
+    const det = $(`v5-task-details-${dd.focusedTaskId}`);
+    det?.addEventListener("toggle", (ev) => {
+      if (ev.target.open) dd.taskStreamExpanded.add(dd.focusedTaskId);
+      else dd.taskStreamExpanded.delete(dd.focusedTaskId);
+      renderCurrent();
+    });
+  }
+
+  card.querySelectorAll("[data-vdd-refresh-stream]").forEach((btn) => {
+    btn.addEventListener("click", () => fetchTaskStream(btn.dataset.vddRefreshStream, { force: true }));
+  });
+
+  card.querySelectorAll("[data-vdd-drawer]").forEach((btn) => {
+    btn.addEventListener("click", () => dd.opts.onOpenTask?.(btn.dataset.vddDrawer, btn.dataset.vddTab || "diff"));
+  });
+
+  card.querySelectorAll("[data-vdd-jump-view]").forEach((btn) => {
+    btn.addEventListener("click", () => dd.opts.onSwitchView?.(btn.dataset.vddJumpView));
+  });
+
+  card.querySelector("[data-vdd-resume]")?.addEventListener(
+    "click",
+    runAction(async () => {
+      await api("/vernal-api/scheduler/start", { method: "POST" });
+      toast("研发调度已启动");
+      await dd.opts.onRefresh?.();
+    })
+  );
+
   card.querySelectorAll("[data-vdd-restart]").forEach((btn) => {
-    btn.addEventListener("click", async (e) => {
-      const b = e.currentTarget;
-      const tid = b.dataset.vddRestart;
-      if (!window.confirm(`确认重置并重新派发任务 ${tid} 吗？旧的卡滞运行将被安全暂停，调度器会使用最新工作流重新执行。`)) return;
-      b.disabled = true;
-      try {
+    btn.addEventListener(
+      "click",
+      runAction(async () => {
+        const tid = btn.dataset.vddRestart;
+        if (!window.confirm(`确认重置并重新派发任务 ${tid} 吗？`)) return;
         await api(`/vernal-api/tasks/${encodeURIComponent(tid)}/restart`, { method: "POST" });
         dd.streamCache.delete(tid);
-        toast(`已重置任务 ${tid}，调度器正在重新派发`);
+        toast(`已重置任务 ${tid}`);
         await dd.opts.onRefresh?.();
-      } catch (err) {
-        toast(`重试失败：${err.message}`);
-      } finally {
-        b.disabled = false;
-      }
-    });
+      })
+    );
+  });
+
+  // Step 5 inline milestone merge
+  card.querySelectorAll("[data-v5-merge]").forEach((btn) => {
+    btn.addEventListener(
+      "click",
+      runAction(async () => {
+        const mid = btn.dataset.v5Merge;
+        if (!window.confirm(`确认通过里程碑 ${mid} 验收并交付？`)) return;
+        const res = await api(`/vernal-api/milestones/${encodeURIComponent(mid)}/merge`, {
+          method: "POST",
+          body: JSON.stringify({ actor: actorName() }),
+        });
+        toast(res.delivery_branch ? `已交付至分支 ${res.delivery_branch}` : `里程碑 ${mid} 已完成交付`);
+        await dd.opts.onRefresh?.();
+      })
+    );
   });
 }

@@ -29,14 +29,13 @@ export function setLoggedInUser(login) {
   _loggedInUser = String(login || "").trim();
   const badge = $("actor-badge");
   if (badge) {
-    badge.textContent = _loggedInUser || ($("actor-input")?.value.trim() || "owner");
+    badge.textContent = _loggedInUser || "owner";
     badge.classList.toggle("hidden", !badge.textContent);
   }
 }
 
 export function actorName() {
-  if (_loggedInUser) return _loggedInUser;
-  return $("actor-input")?.value.trim() || "owner";
+  return _loggedInUser || "owner";
 }
 
 export function toast(msg) {

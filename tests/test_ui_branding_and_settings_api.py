@@ -879,3 +879,84 @@ def test_public_pool_smoke_test_and_next_action_banner(tmp_path: Path, monkeypat
             assert lp["next_action"]["action_kind"] == "approve_plan"
     finally:
         eng.db.close()
+
+
+def test_workbench_v2_pruned_controls_visual_system_and_stream_asset(tmp_path: Path, monkeypatch):
+    static = Path("autodev/server/static")
+    index_html = (static / "index.html").read_text("utf-8")
+    overlay_css = (static / "vernal-overlay.css").read_text("utf-8")
+    stage_css = (static / "vernal-stage.css").read_text("utf-8")
+
+    # Pruned low-frequency controls must not be exposed in default UI
+    for removed_id in (
+        'id="launch-intent"',
+        'id="launch-scratch-collab-seg"',
+        'id="launch-scratch-autostart"',
+        'id="launch-route-picker"',
+        'id="actor-input"',
+        'id="collaboration-mode"',
+        'id="cfg-concurrency"',
+        'id="cfg-director-harness"',
+        'id="cfg-coder-harness"',
+        'id="cfg-qa-harness"',
+        'id="cfg-process-template"',
+        'id="cfg-review-policy"',
+        'id="cfg-doc-profile"',
+        'id="cfg-ci-provider"',
+        'id="plan-mode"',
+    ):
+        assert removed_id not in index_html, f"low-frequency control {removed_id} should be pruned from index.html"
+
+    # Retained minimal V2 workbench & 2-card settings landmarks
+    for kept_marker in (
+        'id="pipeline-stepper"',
+        'id="stage-drilldown-card"',
+        'id="vov-aux-bar"',
+        'id="vset-pool-seg"',
+        'id="cfg-default-model"',
+        'id="runtime-panel"',
+    ):
+        assert kept_marker in index_html
+
+    # Visual system invariants: 1320px container, 3-tone modular classes, no dot-grid on #vernalStage
+    assert "radial-gradient" not in overlay_css
+    assert "1320px" in stage_css
+    assert ".v5-grid" in stage_css
+    assert ".vq-option-grid" in stage_css
+    assert ".v5-bento-grid" in stage_css
+    assert ".ves-root" in stage_css
+    assert f"vernal-stage.css?v={OVERLAY_VERSION}" in overlay_css
+
+    # execution-stream.js is served and simplified settings update preserves advanced config fields
+    monkeypatch.setenv("VERNAL_POOL_DIR", str(tmp_path / "pool"))
+    monkeypatch.setenv("VERNAL_SERVICE_TOKEN_FILE", str(tmp_path / "missing.token"))
+    ws = init_workspace(tmp_path / "workspaces" / "v2proj", name="V2Proj", collaboration_mode="files")
+    eng = Engine(
+        ws,
+        settings=Settings(
+            collaboration_mode="files",
+            runtime_backend="local",
+            process_template="standard",
+            review_policy="risk",
+            max_concurrency=4,
+            execution_pool="local_runner",
+            harness="codex",
+        ),
+    )
+    app = create_app(eng)
+    try:
+        with TestClient(app) as client:
+            r_js = client.get("/vernal-static/js/execution-stream.js")
+            assert r_js.status_code == 200
+            assert "renderExecutionStreamHtml" in r_js.text
+
+            r_cfg = client.post(
+                "/vernal-api/agent/config",
+                json={"execution_pool": "local_runner", "harness": "auto", "model": ""},
+            )
+            assert r_cfg.status_code == 200, r_cfg.text
+            assert eng.settings.process_template == "standard"
+            assert eng.settings.review_policy == "risk"
+            assert eng.settings.max_concurrency == 4
+    finally:
+        eng.db.close()

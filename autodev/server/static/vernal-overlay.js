@@ -1,20 +1,20 @@
 import { api, setActiveProjectId, toast } from "./js/api.js";
 
 const titles = {
-  docs: "文档与详设",
-  overview: "Vernal 工作台",
-  council: "蓝图与圆桌",
+  docs: "规格与文档",
+  overview: "研发工作台",
+  council: "规格与文档",
   squads: "研发看板",
-  inbox: "里程碑与交付",
+  inbox: "审查与交付",
   runtime: "系统设置",
 };
 
 const compactTitles = {
   docs: "文档",
   overview: "工作台",
-  council: "架构",
+  council: "规格",
   squads: "看板",
-  inbox: "审查",
+  inbox: "交付",
   runtime: "设置",
 };
 

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { describeGateState, renderPendingGateBanner } from "../autodev/server/static/js/pipeline.js";
+import { computeFiveStepStatuses, describeGateState, FIVE_STEPS, renderPendingGateBanner } from "../autodev/server/static/js/pipeline.js";
 
 function makePending(recOverrides = {}) {
   return {
@@ -99,4 +99,37 @@ test("R3 pipeline banner enables approve when all preconditions and permissions 
   const html = renderPendingGateBanner(pending);
   assert.doesNotMatch(html, /disabled data-gate-decide="pass"/);
   assert.match(html, /disabled data-gate-decide="waive"/);
+});
+
+test("V2 five-step spine maps backend mission, gate, and task progression accurately", () => {
+  assert.deepEqual(
+    FIVE_STEPS.map((s) => s.name),
+    ["明确需求", "审定规格", "确认方案", "开发与验证", "验收交付"]
+  );
+
+  const s1 = computeFiveStepStatuses(null, { tasks: [], milestones: [] }, { state: "WAITING_ANSWERS", display_state: "WAITING_DECISION" });
+  assert.equal(s1.define, "WAITING");
+  assert.equal(s1.spec, "PENDING");
+
+  const s2 = computeFiveStepStatuses(null, { tasks: [], milestones: [] }, { state: "WAITING_APPROVAL", display_state: "WAITING_DECISION" });
+  assert.equal(s2.define, "DONE");
+  assert.equal(s2.spec, "WAITING");
+
+  const s3 = computeFiveStepStatuses(null, { tasks: [], milestones: [] }, { state: "READY_TO_PUBLISH", display_state: "WAITING_DECISION" });
+  assert.equal(s3.define, "DONE");
+  assert.equal(s3.spec, "DONE");
+  assert.equal(s3.plan, "WAITING");
+
+  const s4 = computeFiveStepStatuses(
+    { stages: [{ id: "code_review", status: "IN_PROGRESS" }] },
+    { status: "RUNNING", scheduler_running: true, tasks: [{ task_id: "T-1", status: "APPROVED" }, { task_id: "T-2", status: "IN_PROGRESS" }], milestones: [] },
+    { state: "PUBLISHED" }
+  );
+  assert.equal(s4.plan, "DONE");
+  assert.equal(s4.build, "ACTIVE");
+  assert.equal(s4.deliver, "PENDING");
+
+  const s5 = computeFiveStepStatuses(null, { status: "COMPLETED", tasks: [{ task_id: "T-1", status: "MERGED" }], milestones: [{ milestone_id: "M1", status: "MERGED" }] }, { state: "PUBLISHED" });
+  assert.equal(s5.build, "DONE");
+  assert.equal(s5.deliver, "DONE");
 });

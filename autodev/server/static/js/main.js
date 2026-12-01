@@ -1,9 +1,10 @@
 import { $, actorName, api, esc, fmtElapsed, getActiveProjectId, projectQuerySuffix, root, setLoggedInUser, toast } from "./api.js";
 import { bindCouncilActions, refreshCouncil } from "./council.js";
-import { pollMissionExecution } from "./mission-execution.js";
 import { renderDAG } from "./dag.js";
 import { handleLiveDrawerEvent, initDrawer, openReportModal, openTaskDrawer } from "./drawer.js";
+import { isDocumentHidden } from "./execution-stream.js";
 import { initLauncher } from "./launcher.js";
+import { pollMissionExecution } from "./mission-execution.js";
 import { renderDocsAndPlan, renderGoalBar, renderRoster, renderSquadColumns } from "./roster.js";
 import { refreshInbox, refreshRuntimePanel, updateInboxBadges } from "./runtime.js";
 import { pollOpenTaskStreams, renderStageDrilldown, resetDrilldownProject } from "./stage-drilldown.js";
@@ -62,41 +63,76 @@ $("vov-aux-bar")?.addEventListener("click", (e) => {
   }
 });
 
+function buildModelOptionsForPool(poolMode) {
+  const pub = state?.runner_summary?.pools?.public_docker || {};
+  if (poolMode === "public_docker") {
+    const defModel = pub.default_model || "deepseek-chat";
+    const reasonModel = pub.reasoning_model || "deepseek-reasoner";
+    const opts = [
+      { value: "auto::", label: `公共沙箱自动选择（默认 ${defModel}）` },
+      { value: `dsh::${defModel}`, label: `DeepSeek Harness · ${defModel}` },
+    ];
+    if (reasonModel && reasonModel !== defModel) {
+      opts.push({ value: `dsh::${reasonModel}`, label: `DeepSeek Harness · ${reasonModel}` });
+    }
+    opts.push({ value: `opencode::${defModel}`, label: `OpenCode · ${defModel}` });
+    return opts;
+  }
+  return [
+    { value: "auto::", label: "自动选用本机已就绪执行器（推荐）" },
+    { value: "codex::", label: "Codex CLI（默认模型）" },
+    { value: "claude-code::", label: "Claude Code（默认模型）" },
+    { value: "opencode::", label: "OpenCode（默认模型）" },
+    { value: "dsh::", label: "DeepSeek Harness（默认模型）" },
+    { value: "codebuddy::", label: "CodeBuddy（默认模型）" },
+  ];
+}
+
+function syncModelOptions(poolMode, currentHarness, currentModel) {
+  const select = $("cfg-default-model");
+  if (!select) return;
+  const options = buildModelOptionsForPool(poolMode);
+  const desiredVal = `${currentHarness || "auto"}::${currentModel || ""}`;
+  select.innerHTML = options.map((o) => `<option value="${esc(o.value)}">${esc(o.label)}</option>`).join("");
+  if (options.some((o) => o.value === desiredVal)) {
+    select.value = desiredVal;
+  } else if (currentHarness && currentHarness !== "auto" && currentModel) {
+    const customLabel = `${currentHarness} · ${currentModel}`;
+    const opt = document.createElement("option");
+    opt.value = desiredVal;
+    opt.textContent = customLabel;
+    select.append(opt);
+    select.value = desiredVal;
+  } else {
+    select.value = options[0].value;
+  }
+}
+
 function updateHarnessCompatHint() {
   const el = $("cfg-harness-compat-hint");
   if (!el || !state) return;
   const rs = state.runner_summary || {};
-  const selectedPool = $("cfg-pool")?.value || state.settings?.execution_pool || "auto";
-  const effectivePool = selectedPool === "auto" ? (rs.effective_pool || "local_runner") : selectedPool;
-  const harness = $("cfg-harness")?.value || state.settings?.harness || "auto";
+  const selectedPool = $("cfg-pool")?.value || state.settings?.execution_pool || "local_runner";
+  const effectivePool = selectedPool === "auto" ? rs.effective_pool || "local_runner" : selectedPool;
+  const rawVal = $("cfg-default-model")?.value || "auto::";
+  const [harness] = rawVal.split("::");
   const localRt = rs.pools?.local_runner?.runtimes || state.runtimes || {};
-  const pubRt = rs.pools?.public_docker?.runtimes || {};
-  const labels = { codex: "Codex", "claude-code": "Claude Code", codebuddy: "CodeBuddy", opencode: "OpenCode", dsh: "DeepSeek Harness (dsh)" };
-  const installedOf = (map) => Object.keys(labels).filter((k) => map?.[k]?.installed).map((k) => labels[k]);
+  const labels = { codex: "Codex", "claude-code": "Claude Code", codebuddy: "CodeBuddy", opencode: "OpenCode", dsh: "DeepSeek Harness" };
+  const installed = Object.keys(labels).filter((k) => localRt?.[k]?.installed).map((k) => labels[k]);
 
   el.classList.remove("vset-compat-warn");
   if (effectivePool === "public_docker") {
-    if (harness !== "auto" && !["dsh", "opencode"].includes(harness)) {
-      el.classList.add("vset-compat-warn");
-      el.textContent = `⚠ 公用 Docker 沙箱仅内置 DeepSeek Harness (dsh) 与 OpenCode，不支持 ${labels[harness] || harness}；请改选 auto / dsh / opencode，或切换为「本机 Runner」。`;
-      return;
-    }
-    el.textContent = "公用 Docker 沙箱内置 DeepSeek Harness (dsh) 与 OpenCode，自动选用时会优先匹配已配置 Key 的执行器。";
+    el.textContent = "公共 Docker 沙箱内置 DeepSeek Harness 与 OpenCode，使用平台共享额度。";
     return;
   }
-  const localInstalled = installedOf(localRt);
   if (harness !== "auto" && localRt?.[harness] && !localRt[harness].installed) {
     el.classList.add("vset-compat-warn");
-    const extra = harness === "dsh" ? "如需使用 dsh，请将上方执行池切换为「锁定公用 Docker 沙箱」，或改选 OpenCode / Codex。" : "请在本机安装对应 CLI 或改选其他已就绪执行器。";
-    el.textContent = `⚠ 当前本机 Runner 未检测到 ${labels[harness] || harness}（本机已装：${localInstalled.join("、") || "无"}）。${extra}`;
+    el.textContent = `当前本机未检测到 ${labels[harness] || harness}（本机已检测：${installed.join("、") || "无"}）。`;
     return;
   }
-  el.textContent = localInstalled.length
-    ? `当前生效池（本机 Runner）已检测：${localInstalled.join("、")}；选 auto 将自动挑选已就绪执行器。`
-    : "自动选择时会优先使用当前选中执行池内已就绪的执行器。";
+  el.textContent = installed.length ? `本机已检测：${installed.join("、")}` : "将使用本机已登录的 CLI 执行器。";
 }
 
-// Phase 1 可选挂载模块（在 WP-0 ~ WP-3 中动态注册或按需导入）
 const viewHooks = {
   onOverviewRender: null,
   onCouncilOpen: null,
@@ -113,14 +149,6 @@ export function registerViewHooks(hooks) {
         }
       : fn;
   }
-}
-
-if ($("actor-input")) {
-  $("actor-input").value = localStorage.getItem("autodev_actor") || "owner";
-  $("actor-input").addEventListener("input", () => {
-    localStorage.setItem("autodev_actor", actorName());
-    if (!state?.current_user) setLoggedInUser("");
-  });
 }
 
 export function switchView(rawView) {
@@ -152,63 +180,26 @@ export function switchView(rawView) {
     populateAgentConfigForm();
     refreshRuntimePanel(refresh);
     viewHooks.onRuntimeOpen?.(state, refresh);
-    requestAnimationFrame(() => updateSettingsTabIndicator());
   }
 }
 
-let activeSettingsTab = "pools";
-function updateSettingsTabIndicator() {
-  const bar = $("vset-tabs");
-  const ind = $("vset-tab-indicator");
-  if (!bar || !ind) return;
-  const activeBtn = bar.querySelector(`.vset-tab[data-vset-tab="${activeSettingsTab}"]`) || bar.querySelector(".vset-tab.active");
-  if (!activeBtn || activeBtn.offsetWidth === 0) return;
-  ind.style.width = `${activeBtn.offsetWidth}px`;
-  ind.style.transform = `translateX(${activeBtn.offsetLeft}px)`;
-  ind.style.opacity = "1";
-}
-
-function selectSettingsTab(tabKey) {
-  activeSettingsTab = tabKey || "pools";
-  const view = $("view-runtime");
-  if (!view) return;
-  view.querySelectorAll(".vset-tab").forEach((btn) => {
-    const on = btn.dataset.vsetTab === activeSettingsTab;
-    btn.classList.toggle("active", on);
-    btn.setAttribute("aria-selected", on ? "true" : "false");
-  });
-  view.querySelectorAll(".vset-pane").forEach((pane) => {
-    const on = pane.dataset.vsetPane === activeSettingsTab;
-    pane.hidden = !on;
-    pane.classList.toggle("active", on);
-  });
-  requestAnimationFrame(updateSettingsTabIndicator);
-}
-
-$("vset-tabs")?.addEventListener("click", (e) => {
-  const btn = e.target.closest("[data-vset-tab]");
-  if (btn) selectSettingsTab(btn.dataset.vsetTab);
-});
-window.addEventListener("resize", () => {
-  if (activeView === "runtime") updateSettingsTabIndicator();
-});
-
 function syncPoolModeButtons(mode) {
-  const val = mode || "auto";
-  if ($("cfg-pool")) $("cfg-pool").value = val;
+  const eff = mode === "public_docker" ? "public_docker" : mode === "local_runner" ? "local_runner" : state?.runner_summary?.effective_pool || "local_runner";
+  if ($("cfg-pool")) $("cfg-pool").value = mode || "local_runner";
   $("vset-pool-seg")?.querySelectorAll("[data-pool-mode]").forEach((btn) => {
-    btn.classList.toggle("active", btn.dataset.poolMode === val);
+    const on = btn.dataset.poolMode === eff;
+    btn.classList.toggle("active", on);
+    btn.setAttribute("aria-checked", on ? "true" : "false");
   });
-  const eff = val === "auto" ? (state?.runner_summary?.effective_pool || "local_runner") : val;
-  $("vset-card-local")?.classList.toggle("is-active", eff === "local_runner");
-  $("vset-card-public")?.classList.toggle("is-active", eff === "public_docker");
   updateHarnessCompatHint();
 }
 
 $("vset-pool-seg")?.addEventListener("click", (e) => {
   const btn = e.target.closest("[data-pool-mode]");
   if (!btn) return;
-  syncPoolModeButtons(btn.dataset.poolMode);
+  const chosenPool = btn.dataset.poolMode;
+  syncPoolModeButtons(chosenPool);
+  syncModelOptions(chosenPool, "auto", "");
   if ($("agent-config-form")) $("agent-config-form")._editing = true;
 });
 
@@ -237,61 +228,63 @@ function scheduleRefresh(delayMs = 150) {
   }, delayMs);
 }
 
+const PROJECT_STATUS_LABELS = {
+  CREATED: "已创建",
+  INGESTED: "已摄入需求",
+  SPECIFIED: "规格已定义",
+  PLANNED: "待确认方案",
+  APPROVED: "待启动研发",
+  RUNNING: "研发中",
+  STALLED: "需处理",
+  COMPLETED: "已交付",
+};
+
 function renderAll() {
   if (!state) return;
   window.__vernalLastState = state;
   setLoggedInUser(state.current_user || "");
-  if ($("actor-fallback-wrap")) {
-    $("actor-fallback-wrap").hidden = Boolean(state.current_user);
-  }
 
   $("project-name").textContent = `${state.name}`;
   const st = $("project-status");
-  st.textContent = state.planning ? "PLANNING" : state.status;
-  st.className = `status-pill ${state.planning ? "RUNNING" : state.status}`;
+  if (st) {
+    st.textContent = state.planning ? "规划中" : PROJECT_STATUS_LABELS[state.status] || state.status;
+    st.className = `status-pill ${state.planning ? "RUNNING" : state.status}`;
+  }
 
   const srcPill = $("project-source-pill");
   if (srcPill) {
     const modeLabels = {
-      local_folder: state.settings?.collaboration_mode === "git" ? "本机 Git 副本" : "本机目录",
-      host_link: "远程目录桥接",
+      local_folder: state.settings?.collaboration_mode === "git" ? "本地 Git" : "本地目录",
+      host_link: "远程目录",
       git_repo: "Git 仓库",
-      import_folder: "已导入目录",
-      scratch: state.settings?.collaboration_mode === "git" ? "Git 分支模式" : "文件交接模式",
+      import_folder: "导入目录",
+      scratch: state.settings?.collaboration_mode === "git" ? "Git 交付" : "文件交付",
     };
-    const baseTxt = modeLabels[state.source_mode] || "Git 分支模式";
+    const baseTxt = modeLabels[state.source_mode] || "文件交付";
     srcPill.textContent = state.git_branch ? `${baseTxt} · ${state.git_branch}` : baseTxt;
     srcPill.title = state.workspace_root || "";
     srcPill.classList.remove("hidden");
   }
 
   if ($("side-backend")) {
-    $("side-backend").textContent = state.settings?.runtime_backend || "local";
-    $("side-backend").className = `tag ${state.settings?.runtime_backend === "loopforge" ? "ok" : ""}`;
+    const isLf = state.settings?.runtime_backend === "loopforge";
+    $("side-backend").textContent = isLf ? "标准底座" : "本地模式";
+    $("side-backend").className = `tag ${isLf ? "ok" : ""}`;
   }
 
   const rt = state.runtimes || {};
   const rs = state.runner_summary || {};
   if ($("pool-pill")) {
     $("pool-pill").textContent =
-      rs.effective_pool === "public_docker"
-        ? "公用 Docker"
-        : rs.effective_pool === "local_runner"
-          ? "本机 Runner"
-          : "本地执行";
-  }
-  const pool = rs.pools?.public_docker;
-  if ($("pool-status") && pool) {
-    const modeLabel =
-      (state.settings?.execution_pool || "auto") === "public_docker"
-        ? "当前策略：锁定公用 Docker 沙箱"
-        : (state.settings?.execution_pool || "auto") === "local_runner"
-          ? "当前策略：锁定本机个人 Runner"
-          : `当前策略：智能自动（当前生效：${rs.effective_pool === "public_docker" ? "公用 Docker 沙箱" : "本机 Runner"}）`;
-    $("pool-status").textContent = modeLabel;
+      rs.effective_pool === "public_docker" ? "公共 Docker" : rs.effective_pool === "local_runner" ? "本机执行器" : "本地执行";
   }
 
-  // 双执行池并列状态卡片（永远同时渲染本机 Runner 与公用 Docker 沙箱的真实能力）
+  const pool = rs.pools?.public_docker;
+  if ($("pool-status")) {
+    const activePoolLabel = rs.effective_pool === "public_docker" ? "公共 Docker" : "本机执行器";
+    $("pool-status").textContent = `当前生效：${activePoolLabel}`;
+  }
+
   const localPoolRt = rs.pools?.local_runner?.runtimes || rt;
   const localOnline = Boolean(rs.pools?.local_runner?.online ?? (rs.online_count > 0 || state.settings?.runtime_backend === "local"));
   const localHosts = (rs.pools?.local_runner?.runner_names || rs.runner_names || []).filter(Boolean);
@@ -302,276 +295,76 @@ function renderAll() {
   }
   if ($("vset-local-hosts")) {
     $("vset-local-hosts").textContent = localHosts.length
-      ? `在线执行机：${localHosts.join("、")}`
+      ? localHosts.join("、")
       : state.settings?.runtime_backend === "local"
-        ? "本地调试执行模式"
-        : "未检测到在线本机 Runner（运行 ./vernal.sh 或复制下方命令接入）";
+        ? "本地运行模式"
+        : "未检测到在线 Runner";
   }
-  const renderRtChip = ([k, label], sourceMap, allowCbClick = false) => {
-    const info = sourceMap?.[k] || {};
-    const cls = !info.installed ? "" : info.ready ? "ok" : "warn";
-    const statusTxt = !info.installed
-      ? "未检测"
-      : info.ready
-        ? info.needs_api_key
-          ? "凭据就绪"
-          : "免配置就绪"
-        : info.api_key_configured === null
-          ? "待核实"
-          : "缺少凭据";
-    const tip = esc(`${info.note || ""}${info.bin ? " (" + info.bin + ")" : ""}`);
-    const clickAttr = allowCbClick && k === "codebuddy" ? ' data-open-cb-key="1" style="cursor:pointer"' : "";
-    return `<span class="vset-rt-chip ${cls}" title="${tip}"${clickAttr}><i></i><span>${esc(label)}</span><em>${esc(statusTxt)}</em></span>`;
-  };
+
   const localRtBox = $("vset-local-runtimes");
   if (localRtBox) {
-    const localEntries = [
+    const entries = [
       ["codex", "Codex"],
       ["claude-code", "Claude Code"],
-      ["codebuddy", "CodeBuddy"],
       ["opencode", "OpenCode"],
-      ["dsh", "DeepSeek Harness"],
+      ["dsh", "DeepSeek"],
+      ["codebuddy", "CodeBuddy"],
     ];
-    localRtBox.innerHTML = localEntries.map((ent) => renderRtChip(ent, localPoolRt, true)).join("");
-    localRtBox.querySelectorAll("[data-open-cb-key]").forEach((el) => {
-      el.addEventListener("click", () => {
-        const box = $("cb-key-box");
-        if (box) {
-          box._userToggled = true;
-          box.hidden = !box.hidden;
-        }
-      });
-    });
+    localRtBox.innerHTML = entries
+      .map(([k, label]) => {
+        const info = localPoolRt?.[k] || {};
+        const cls = !info.installed ? "" : info.ready ? "ok" : "warn";
+        const statusTxt = !info.installed ? "未安装" : info.ready ? "就绪" : "待配置";
+        return `<span class="vset-rt-chip ${cls}"><i></i><span>${esc(label)}</span><em>${esc(statusTxt)}</em></span>`;
+      })
+      .join("");
   }
 
   if (pool) {
-    const installOk = Boolean(pool.install_ready ?? (pool.image_ready && pool.key_configured));
     const projReady = Boolean(pool.project_ready);
-    const pubWarn = Boolean(installOk || pool.image_ready || pool.key_configured);
+    const pubWarn = Boolean(pool.image_ready || pool.key_configured);
     if ($("vset-public-dot")) $("vset-public-dot").className = `vset-pool-dot ${projReady ? "ok" : pubWarn ? "warn" : ""}`;
     if ($("vset-public-status")) {
-      const stLabel = projReady
-        ? "当前项目可用"
-        : !pool.image_ready
-          ? "镜像待构建"
-          : !pool.key_configured
-            ? "待配置 Key"
-            : !pool.identity_configured
-              ? "账号待启用"
-              : pool.project_authorized === false
-                ? "待授权当前项目"
-                : pool.identity_verified === false
-                  ? "账号待核验"
-                  : "底座已装 · 待核验";
-      $("vset-public-status").textContent = stLabel;
+      $("vset-public-status").textContent = projReady ? "可用" : !pool.image_ready ? "未构建" : !pool.key_configured ? "待配置" : "待授权";
       $("vset-public-status").className = `vset-state-pill ${projReady ? "ok" : "warn"}`;
     }
     if ($("vset-public-image")) {
-      $("vset-public-image").textContent = `镜像 ${pool.sandbox_image || "autodev-runtime-sandbox:latest"} · ${pool.image_ready ? "已安装" : "待构建"}${pool.deepseek_key_configured ? ` · DeepSeek Key (${pool.deepseek_key_masked})` : ""}`;
+      $("vset-public-image").textContent = pool.default_model ? `默认模型 ${pool.default_model}` : "托管隔离沙箱与共享额度";
     }
-    const pubRtBox = $("vset-public-runtimes");
-    if (pubRtBox) {
-      const pubEntries = [
-        ["dsh", "DeepSeek Harness (dsh)"],
-        ["opencode", "OpenCode"],
-      ];
-      pubRtBox.innerHTML = pubEntries.map((ent) => renderRtChip(ent, pool.runtimes || {}, false)).join("");
-    }
-    const checksBox = $("vset-public-checks");
-    if (checksBox) {
-      const last = pool.last_sandbox_run;
-      const smoke = pool.last_smoke;
-      const lastTxt = smoke
-        ? `试跑 ${smoke.harness}/${smoke.model || "-"} · ${smoke.ok ? "通过 ✓" : "失败"}${smoke.run_id ? ` (${smoke.run_id.slice(0, 12)})` : ""}`
-        : last
-          ? `${last.task_id} · ${last.state}（${String(last.updated_at || "").slice(0, 19).replace("T", " ")}）`
-          : "尚无本项目公用沙箱执行记录（可点击下方「用当前项目试跑」验证）";
-      const lastCls = smoke ? (smoke.ok ? "ok" : "err") : last ? (last.state === "FINISHED" ? "ok" : last.state === "FAILED" ? "err" : "warn") : "";
-      const acctLabel = !pool.identity_configured
-        ? "待签发公用执行账号"
-        : pool.has_personal_runner
-          ? `公用账号 ${pool.service_login || ""} 绑定了个人执行机（不可用）`
-          : pool.project_authorized === true
-            ? `公用账号 ${pool.service_login || ""}${pool.service_user_id ? ` (#${pool.service_user_id})` : ""} 已授权当前项目`
-            : pool.project_authorized === false
-              ? `公用账号 ${pool.service_login || ""}${pool.service_user_id ? ` (#${pool.service_user_id})` : ""} 尚未加入当前项目成员`
-              : `公用账号 ${pool.service_login || "已配置"}（登录后自动核验项目授权）`;
-      const acctCls = pool.project_authorized === true && pool.identity_verified !== false ? "ok" : pool.has_personal_runner ? "err" : "warn";
-      checksBox.innerHTML = `
-        <div class="vset-check-row ${installOk ? "ok" : "warn"}"><i></i><span><strong>镜像与额度：</strong>${installOk ? "沙箱镜像已安装，公用模型 Key 已配置" : !pool.image_ready ? "沙箱镜像尚未构建" : "尚未配置公用模型 Key"}</span></div>
-        <div class="vset-check-row ${acctCls}"><i></i><span><strong>账号与项目授权：</strong>${esc(acctLabel)}</span></div>
-        <div class="vset-check-row ${lastCls}"><i></i><span><strong>最近沙箱实测：</strong>${esc(lastTxt)}</span></div>
-      `;
-    }
-    renderPublicSmokeResult(pool.last_smoke);
+    const authStrip = $("vset-public-auth-strip");
     const authText = $("vset-public-auth-text");
     const authBtn = $("btn-authorize-pool-project");
-    if (authText) {
-      if (!pool.identity_configured) {
-        authText.textContent = "保存 DeepSeek / OpenAI API Key 后将自动签发公用执行账号";
-      } else if (pool.project_authorized === true) {
-        authText.textContent = "在上方切到「锁定公用 Docker 沙箱」并选 dsh 或 OpenCode，保存后即可启动沙箱执行 ✓";
-      } else if (pool.project_authorized === false) {
-        authText.textContent = "请先点击右侧「一键授权当前项目」，将公用账号加入本项目可写成员后再锁定沙箱执行";
-      } else {
-        authText.textContent = `公用账号：${pool.service_login || "已配置"}（使用前请确认已加入当前项目成员）`;
+    if (authStrip && authText && authBtn) {
+      const needAuth = Boolean(pool.identity_configured && pool.project_authorized === false && pool.can_authorize);
+      authStrip.hidden = !needAuth;
+      if (needAuth) {
+        authText.textContent = `公共账号 ${pool.service_login || ""} 尚未加入本项目成员`;
+        authBtn.classList.remove("hidden");
       }
     }
-    if (authBtn) {
-      authBtn.classList.toggle("hidden", !(pool.identity_configured && pool.project_authorized === false && pool.can_authorize));
-    }
   }
-  const personalDsh = $("vset-personal-dsh-status");
-  if (personalDsh) {
-    const ocOk = Boolean(rs.personal_cli?.opencode);
-    const dshOk = Boolean(rs.personal_cli?.dsh);
-    const localHasOc = Boolean(localPoolRt?.opencode?.installed);
-    const localHasDsh = Boolean(localPoolRt?.dsh?.installed);
-    if (ocOk && dshOk) {
-      personalDsh.textContent = localOnline && localHasOc && !localHasDsh
-        ? "聊天助手个人凭据已就绪（OpenCode ✓ · dsh ✓）— 本机已装 OpenCode，聊天页请选 OpenCode → deepseek-chat"
-        : "聊天助手个人凭据已就绪（OpenCode ✓ · dsh ✓）";
-    } else if (dshOk && !ocOk) {
-      personalDsh.textContent = "已配置 dsh，尚未配置 OpenCode（若本机仅装 OpenCode，请点左侧同步按钮一键补齐）";
-    } else if (ocOk && !dshOk) {
-      personalDsh.textContent = "聊天助手 OpenCode 凭据已就绪 ✓（点左侧同步按钮可同时补齐 dsh）";
-    } else {
-      personalDsh.textContent = "聊天助手尚未配置 DeepSeek 凭据（点击左侧按钮可一键同步 OpenCode + dsh）";
-    }
-  }
+
   if (!$("agent-config-form")?._editing) {
-    syncPoolModeButtons(state.settings?.execution_pool || "auto");
+    syncPoolModeButtons(state.settings?.execution_pool || "local_runner");
   }
   updateHarnessCompatHint();
 
-  const renderPill = (elId, info, activeModel = "") => {
-    const el = $(elId);
-    if (!el) return;
-    if (!info) {
-      el.textContent = "未提供";
-      el.className = "tag";
-      el.title = "";
-      return;
-    }
-    if (!info.installed) {
-      el.textContent = info.runner_online === false ? "Runner 离线" : "未安装";
-      el.className = info.runner_online === false ? "tag warn" : "tag";
-    } else if (info.ready) {
-      el.textContent = activeModel || "就绪";
-      el.className = "tag ok";
-    } else {
-      el.textContent = info.api_key_configured === null ? "凭据待核实" : "缺少凭据";
-      el.className = "tag warn";
-    }
-    el.title = `${info.note || ""}${info.bin ? " · " + info.bin : ""}`;
-  };
-  renderPill("codex-pill", rt.codex, state.settings?.effective_harness === "codex" ? state.settings?.model || "就绪" : "就绪");
-  renderPill("codebuddy-pill", rt.codebuddy);
-  renderPill("opencode-pill", rt.opencode);
-  renderPill("dsh-pill", rt.dsh);
-
-  const badgesEl = $("agent-runtime-badges");
-  if (badgesEl) {
-    const entries = [
-      ["codex", "Codex"],
-      ["codebuddy", "CodeBuddy"],
-      ["claude-code", "Claude Code"],
-      ["opencode", "OpenCode"],
-      ["dsh", "DeepSeek Harness"],
-    ];
-    const sourceLabel =
-      rs.effective_pool === "public_docker"
-        ? "公用 Docker 沙箱："
-        : rs.source === "loopforge_runner"
-          ? `在线 Runner（${(rs.runner_names || []).join(", ")}）：`
-          : state.settings?.runtime_backend === "loopforge"
-            ? "Runner 离线（请执行 ./vernal.sh 启动）："
-            : "本机环境扫描：";
-    badgesEl.innerHTML =
-      `<span class="muted" style="font-size:12px">${esc(sourceLabel)}</span>` +
-      entries
-        .map(([k, label]) => {
-          const info = rt[k] || {};
-          const cls = !info.installed ? "" : info.ready ? "ok" : "warn";
-          const statusTxt = !info.installed
-            ? "未检测"
-            : info.ready
-              ? info.needs_api_key
-                ? "凭据就绪"
-                : "免配置就绪"
-              : info.api_key_configured === null
-                ? "待核实"
-                : "缺少凭据";
-          const tip = esc(`${info.note || ""}${info.bin ? " (" + info.bin + ")" : ""}`);
-          const clickAttr = k === "codebuddy" ? ' data-open-cb-key="1" style="cursor:pointer"' : "";
-          return `<span class="tag ${cls}" title="${tip}"${clickAttr}>${label} · ${statusTxt}</span>`;
-        })
-        .join("");
-    badgesEl.querySelectorAll("[data-open-cb-key]").forEach((el) => {
-      el.addEventListener("click", () => {
-        const box = $("cb-key-box");
-        if (box) {
-          box._userToggled = true;
-          box.hidden = !box.hidden;
-        }
-      });
-    });
-  }
-
-  const cbBox = $("cb-key-box");
-  if (cbBox && state.settings?.runtime_backend === "loopforge") {
-    const cbInfo = rt.codebuddy || {};
-    const cbSelected = [
-      state.settings.harness,
-      state.settings.director_harness,
-      state.settings.raw_coder_harness,
-      state.settings.qa_harness,
-    ].includes("codebuddy");
-    if ((cbInfo.installed && !cbInfo.ready) || (cbSelected && !cbInfo.ready)) {
-      cbBox.hidden = false;
-    } else if (cbInfo.ready && !cbBox._userToggled) {
-      cbBox.hidden = true;
-    }
-    if ($("cb-key-env") && rs.codebuddy_internet_environment !== undefined && !$("cb-key-env")._touched) {
-      $("cb-key-env").value = rs.codebuddy_internet_environment || "";
-    }
-  }
-
   const effHint = $("cfg-effective-hint");
   if (effHint && state.settings) {
-    effHint.textContent = `当前生效：流程=${state.settings.process_template || "legacy"} · 总监=${state.settings.effective_harness || "-"} · 编码=${state.settings.effective_coder_harness || "-"} · 审查=${state.settings.effective_qa_harness || "-"}`;
+    effHint.textContent = `当前默认：${state.settings.effective_harness || "auto"}${state.settings.model ? " · " + state.settings.model : ""}`;
   }
 
-  const u = state.usage_total || { input: 0, cached: 0, output: 0, reasoning: 0 };
-  $("usage-pill").textContent = `Tokens ${(u.input + u.output).toLocaleString()} · 缓存 ${u.cached.toLocaleString()}`;
+  const u = state.usage_total || { input: 0, cached: 0, output: 0 };
+  if ($("usage-pill")) $("usage-pill").textContent = `${(u.input + u.output).toLocaleString()} Tokens`;
 
-  // 顶栏单一主 CTA 阶段机：确保同一时刻只有一个 btn-primary
-  const sliceCount = state.slices ?? state.slices_count ?? 0;
   const uninitialized = state.workspace_initialized === false;
-  const needsPlan = !uninitialized && ["CREATED", "INGESTED", "SPECIFIED"].includes(state.status);
-  const canPlanNow = needsPlan && !state.planning && (state.specifications_enabled || state.mission_count || sliceCount > 0 || state.source_mode !== "scratch");
-  const isPlanned = state.status === "PLANNED" && !state.planning && !state.scheduler_running;
-  const canStart = !state.scheduler_running && ["APPROVED", "RUNNING", "STALLED"].includes(state.status);
-
   $("btn-launcher-toggle")?.classList.toggle("btn-primary", uninitialized);
-  const btnPlan = $("btn-plan");
-  if (btnPlan) {
-    btnPlan.textContent = (state.specifications_enabled || state.mission_count) ? "继续需求交付" : (state.milestones || []).length > 0 ? "重新立项" : "开始立项评审";
-    btnPlan.classList.toggle("btn-primary", canPlanNow);
-    btnPlan.classList.toggle("hidden", uninitialized || state.scheduler_running || isPlanned || state.status === "COMPLETED");
-  }
-  $("btn-approve-and-start")?.classList.toggle("hidden", !isPlanned);
-  $("btn-approve")?.classList.toggle("hidden", !isPlanned);
-  $("btn-start")?.classList.toggle("hidden", !canStart);
   $("btn-stop")?.classList.toggle("hidden", !state.scheduler_running);
 
   launcher?.syncAutoOpen(state);
 
-  const modeSel = $("plan-mode");
-  if (modeSel && !modeSel._touched) modeSel.value = state.settings?.planning_mode || "goal";
   if ($("plan-summary")) $("plan-summary").textContent = state.plan_summary || "尚未生成规划";
 
-  // 左侧导航与收件箱角标同步
   const cc = $("nav-council-cnt");
   if (cc) {
     cc.textContent = String(state.council_count || 0);
@@ -581,11 +374,6 @@ function renderAll() {
   if (tc) {
     tc.textContent = String((state.tasks || []).length);
     tc.classList.toggle("hidden", !(state.tasks || []).length);
-  }
-  if ($("collaboration-mode")) {
-    $("collaboration-mode").value = state.settings?.collaboration_mode || "git";
-    $("collaboration-mode").disabled =
-      state.source_mode === "host_link" || state.planning || state.scheduler_running || (state.milestones || []).length > 0;
   }
 
   renderGoalBar(state);
@@ -616,9 +404,6 @@ $("btn-refresh-inbox")?.addEventListener("click", () => {
   refreshInbox(state, refresh, openTaskDrawer, openReportModal);
   viewHooks.onInboxOpen?.(state, refresh, openTaskDrawer);
 });
-$("plan-mode")?.addEventListener("change", (e) => {
-  e.target._touched = true;
-});
 
 $("btn-ingest")?.addEventListener("click", async () => {
   try {
@@ -631,78 +416,23 @@ $("btn-ingest")?.addEventListener("click", async () => {
   }
 });
 
-async function triggerPlan(extra = "") {
-  if (state?.specifications_enabled || state?.mission_count) {
-    switchView("council");
-    return;
-  }
-  if ((state?.milestones || []).length > 0) {
-    if (!window.confirm("当前项目已生成研发蓝图，重新立项将覆盖未开始的拆解规划（如需局部变更建议使用「变更与评审」）。确认继续重新立项吗？")) {
-      return;
-    }
-  }
-  const mode = $("plan-mode")?.value || state?.settings?.planning_mode || "goal";
-  try {
-    await api("/vernal-api/plan", { method: "POST", body: JSON.stringify({ extra_instructions: extra, mode }) });
-    toast(mode === "goal" ? "已启动多智能体架构评审与立项拆解" : "已启动后台蓝图拆解");
-    await refresh();
-    if (mode === "goal") switchView("council");
-  } catch (err) {
-    toast(`启动失败：${err.message}`);
-  }
-}
-$("btn-plan")?.addEventListener("click", () => triggerPlan(""));
-$("btn-plan-extra")?.addEventListener("click", () => triggerPlan($("plan-extra")?.value || ""));
-
-$("btn-approve")?.addEventListener("click", async () => {
-  try {
-    await api("/vernal-api/plan/approve", { method: "POST", body: JSON.stringify({ actor: actorName() }) });
-    toast("立项蓝图已批准");
-    await refresh();
-  } catch (err) {
-    toast(`批准失败：${err.message}`);
-  }
-});
-
-$("btn-approve-and-start")?.addEventListener("click", async () => {
-  try {
-    await api("/vernal-api/plan/approve", { method: "POST", body: JSON.stringify({ actor: actorName() }) });
-    await api("/vernal-api/scheduler/start", { method: "POST" });
-    toast("蓝图已批准并启动自动研发流水线");
-    await refresh();
-    switchView("overview");
-  } catch (err) {
-    toast(`启动失败：${err.message}`);
-  }
-});
-
-$("btn-start")?.addEventListener("click", async () => {
-  try {
-    await api("/vernal-api/scheduler/start", { method: "POST" });
-    toast("研发调度器已启动");
-    await refresh();
-  } catch (err) {
-    toast(`启动失败：${err.message}`);
-  }
-});
-
 $("btn-stop")?.addEventListener("click", async () => {
-  if (!window.confirm("确认暂停当前研发调度器吗？正在执行的工位将在当前原子步骤结束后安全停机。")) return;
+  if (!window.confirm("确认暂停当前研发调度吗？正在执行的任务将在当前步骤结束后安全停机。")) return;
   await api("/vernal-api/scheduler/stop", { method: "POST" });
   toast("已发送暂停调度信号");
   await refresh();
 });
 
-// 仅做轻量文本计时跳秒，不再每秒重绘整张 SVG DAG
+// 轻量文本计时跳秒（不重绘 DAG）
 setInterval(() => {
   root().querySelectorAll(".elapsed[data-start]").forEach((el) => {
     el.textContent = fmtElapsed(el.dataset.start);
   });
 }, 1000);
 
-// 概览页自动轮询底层节点级实时进度（10 秒）与已展开任务的思考/命令流（4 秒）
+// 概览页自动轮询节点进度（隐藏标签页降频）
 setInterval(() => {
-  if (activeView !== "overview" || !state || state.workspace_initialized === false) return;
+  if (isDocumentHidden() || activeView !== "overview" || !state || state.workspace_initialized === false) return;
   const hasWatchable =
     state.scheduler_running ||
     state.status === "RUNNING" ||
@@ -711,11 +441,17 @@ setInterval(() => {
 }, 10000);
 
 setInterval(() => {
-  if (document.hidden) return;
+  if (!state || state.workspace_initialized === false) return;
   if (activeView === "council") pollMissionExecution();
-  if (activeView !== "overview" || !state || state.workspace_initialized === false) return;
-  pollOpenTaskStreams();
+  if (activeView === "overview") pollOpenTaskStreams();
 }, 4000);
+
+document.addEventListener("visibilitychange", () => {
+  if (!isDocumentHidden() && state && state.workspace_initialized !== false) {
+    if (activeView === "overview") pollOpenTaskStreams();
+    if (activeView === "council") pollMissionExecution();
+  }
+});
 
 let activeEventSource = null;
 
@@ -805,194 +541,83 @@ launcher = initLauncher({
   },
   onSwitchView: (v) => switchView(v),
 });
-document.addEventListener("vernal-setup-workspace", e => launcher.open("local_folder", e.detail));
+document.addEventListener("vernal-setup-workspace", (e) => launcher.open("local_folder", e.detail));
 $("btn-launcher-toggle")?.addEventListener("click", () => {
   const panel = $("project-launcher");
   if (!panel) return;
   if (panel.hidden) launcher.open();
   else launcher.close();
 });
-$("cb-key-env")?.addEventListener("change", (e) => {
-  e.target._touched = true;
-});
-$("btn-cb-key-save")?.addEventListener("click", async () => {
-  const key = $("cb-key-input")?.value?.trim() || "";
-  const env = $("cb-key-env")?.value || "";
-  if (!key) {
-    toast("请先粘贴 CodeBuddy API Key");
-    return;
-  }
-  const btn = $("btn-cb-key-save");
-  if (btn) btn.disabled = true;
-  try {
-    await api("/vernal-api/credentials/codebuddy", {
-      method: "POST",
-      body: JSON.stringify({ api_key: key, internet_environment: env }),
-    });
-    if ($("cb-key-input")) $("cb-key-input").value = "";
-    toast("CodeBuddy API Key 已安全保存，Runner 已就绪");
-    await refresh();
-  } catch (err) {
-    toast(`保存失败：${err.message}`);
-  } finally {
-    if (btn) btn.disabled = false;
-  }
-});
-$("btn-cb-key-jump")?.addEventListener("click", () => {
-  document.dispatchEvent(new CustomEvent("vernal-jump-native", { detail: { view: "settings" } }));
-});
-
-const nativeAssignments = [["cfg-native-executor", "native_executor_user_id"], ["cfg-native-approver", "native_approver_user_id"]];
-for (const [id] of nativeAssignments) {
-  $(id)?.addEventListener("focus", async () => {
-    const select = $(id);
-    try {
-      const projects = await api("/api/projects");
-      const project = projects.find(p => p.id === state.settings.loopforge_project_id);
-      if (!project) return;
-      const members = new Map([[project.ownerId, project.ownerName || project.ownerId]]);
-      for (const member of project.members || []) {
-        if (member.role !== "viewer") members.set(member.userId, member.loginName || member.userId);
-      }
-      const selected = select.value;
-      select.replaceChildren(new Option("项目默认", ""));
-      for (const [uid, name] of members) if (uid) select.add(new Option(String(name), String(uid)));
-      select.value = selected;
-    } catch (err) { toast(err.message); }
-  });
-}
-$("copy-pool-account")?.addEventListener("click", async () => {
-  try {
-    const pool = await api("/vernal-api/runtime/public-pool");
-    if (!pool.service_login) { toast("请先配置公用账号"); return; }
-    await navigator.clipboard.writeText(pool.service_login);
-    toast("已复制公用账号，请在项目成员页授予成员权限");
-  } catch (err) { toast(err.message); }
-});
-$("enroll-company-model")?.addEventListener("click", async () => {
-  try {
-    await api("/vernal-api/runtime/public-pool/enroll", {method:"POST"});
-    toast("当前执行账号已启用公司模型");
-  } catch (err) { toast(err.message); }
-});
 
 function populateAgentConfigForm() {
   if (!state?.settings || !$("agent-config-form")) return;
   const s = state.settings;
-  if ($("pool-project-members") && s.loopforge_project_id) {
-    $("pool-project-members").href = "/#/projects/" + encodeURIComponent(s.loopforge_project_id) + "/members";
-    $("pool-project-members").target = "_top";
-  }
-  if ($("cfg-process-template")) $("cfg-process-template").value = s.process_template || "legacy";
-  if ($("cfg-review-policy")) $("cfg-review-policy").value = s.review_policy || "off";
-  if ($("cfg-doc-profile")) $("cfg-doc-profile").value = s.doc_profile || "default";
-  if ($("cfg-ci-provider")) $("cfg-ci-provider").value = s.ci_provider || "none";
-  for (const [id, key] of nativeAssignments) {
-    const select = $(id);
-    if (!select) continue;
-    const value = String(s[key] || "");
-    if (value && !Array.from(select.options).some(o => o.value === value)) select.add(new Option(value,value));
-    select.value = value;
-  }
-  if ($("cfg-pool")) syncPoolModeButtons(s.execution_pool || "auto");
-  const publicPool = state.runner_summary?.pools?.public_docker || {};
-  if ($("pool-deepseek-url")) $("pool-deepseek-url").value = publicPool.deepseek_base_url || "";
-  if ($("pool-openai-url")) $("pool-openai-url").value = publicPool.openai_base_url || "";
-  if ($("pool-model")) $("pool-model").value = publicPool.default_model || "";
-  if ($("pool-reasoning")) $("pool-reasoning").value = publicPool.reasoning_model || "";
-  if ($("cfg-harness")) $("cfg-harness").value = s.harness || "auto";
-  if ($("cfg-model")) $("cfg-model").value = s.model || "";
-  if ($("cfg-concurrency")) $("cfg-concurrency").value = String(s.max_concurrency || 2);
-  if ($("cfg-director-harness")) $("cfg-director-harness").value = s.director_harness || "";
-  if ($("cfg-coder-harness")) $("cfg-coder-harness").value = s.raw_coder_harness ?? "";
-  if ($("cfg-qa-harness")) $("cfg-qa-harness").value = s.qa_harness || "";
-  if ($("cfg-director-model")) $("cfg-director-model").value = s.director_model || "";
-  if ($("cfg-coder-model")) $("cfg-coder-model").value = s.coder_model || "";
-  if ($("cfg-qa-model")) $("cfg-qa-model").value = s.qa_model || "";
+  const poolMode = s.execution_pool === "public_docker" ? "public_docker" : s.execution_pool === "local_runner" ? "local_runner" : state.runner_summary?.effective_pool || "local_runner";
+  syncPoolModeButtons(poolMode);
+  syncModelOptions(poolMode, s.harness || "auto", s.model || "");
   updateHarnessCompatHint();
 }
 
-$("cfg-harness")?.addEventListener("change", () => updateHarnessCompatHint());
-$("agent-config-form")?.addEventListener("input", () => {
-  $("agent-config-form")._editing = true;
+$("cfg-default-model")?.addEventListener("change", () => {
+  if ($("agent-config-form")) $("agent-config-form")._editing = true;
+  updateHarnessCompatHint();
 });
+
 $("btn-agent-toggle")?.addEventListener("click", () => {
+  const menu = $("btn-agent-toggle")?.closest("details");
+  if (menu) menu.open = false;
   switchView("runtime");
 });
+
+const savedTheme = localStorage.getItem("vernal_theme");
+if (savedTheme === "dark" || savedTheme === "light") {
+  if (!document.documentElement.dataset.theme) document.documentElement.dataset.theme = savedTheme;
+}
+function syncThemeButtonLabel() {
+  const btn = $("btn-theme-toggle");
+  if (!btn) return;
+  const isDark = document.documentElement.dataset.theme === "dark";
+  btn.textContent = isDark ? "切换浅色主题" : "切换深色主题";
+}
+syncThemeButtonLabel();
+$("btn-theme-toggle")?.addEventListener("click", () => {
+  const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+  document.documentElement.dataset.theme = next;
+  localStorage.setItem("vernal_theme", next);
+  syncThemeButtonLabel();
+  const menu = $("btn-theme-toggle")?.closest("details");
+  if (menu) menu.open = false;
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") {
+    root().querySelectorAll("details.more-actions-menu[open]").forEach((d) => {
+      d.open = false;
+    });
+  }
+});
+document.addEventListener("click", (e) => {
+  root().querySelectorAll("details.more-actions-menu[open]").forEach((d) => {
+    if (!d.contains(e.target)) d.open = false;
+  });
+});
+
 $("btn-agent-rescan")?.addEventListener("click", async () => {
   try {
     const res = await api("/vernal-api/agent/rescan", { method: "POST" });
-    toast(`扫描完成，推荐执行器：${res.preferred_harness || "暂无可选执行器"}`);
+    toast(`状态已刷新（推荐执行器：${res.preferred_harness || "自动"}）`);
     await refresh();
+    await refreshRuntimePanel(refresh);
   } catch (err) {
-    toast(`扫描失败：${err.message}`);
+    toast(`刷新失败：${err.message}`);
   }
 });
-function renderPublicSmokeResult(smoke) {
-  const box = $("vset-public-smoke-result");
-  if (!box) return;
-  if (!smoke || !Array.isArray(smoke.steps) || !smoke.steps.length) {
-    box.hidden = true;
-    return;
-  }
-  box.hidden = false;
-  const runBtn = smoke.run_id
-    ? `<button type="button" class="btn btn-xs" data-smoke-run="${esc(smoke.run_id)}">查看试跑 Run ${esc(smoke.run_id.slice(0, 12))} ↗</button>`
-    : "";
-  box.innerHTML = `
-    <div class="vset-smoke-head">
-      <strong>最近试跑（${esc(smoke.harness || "-")} / ${esc(smoke.model || "-")}）· ${smoke.ok ? "全部通过 ✓" : "未通过"}</strong>
-      <div class="vset-inline-actions">${runBtn}<span class="muted" style="font-size:11px">${esc(String(smoke.tested_at || "").slice(0, 19).replace("T", " "))}</span></div>
-    </div>
-    <div class="vset-smoke-steps">${smoke.steps
-      .map(
-        (st) => `<div class="vset-check-row ${st.ok ? "ok" : "err"}"><i></i><span><strong>${st.ok ? "✓" : "✕"} ${esc(st.label)}：</strong>${esc(st.detail || "")}</span></div>`
-      )
-      .join("")}</div>
-  `;
-  box.querySelector("[data-smoke-run]")?.addEventListener("click", (e) => {
-    document.dispatchEvent(new CustomEvent("vernal-jump-native", { detail: { view: "runs", runId: e.currentTarget.dataset.smokeRun } }));
-  });
-}
-
-async function runPublicPoolSmoke(harness, btn) {
-  const box = $("vset-public-smoke-result");
-  const orig = btn.textContent;
-  btn.disabled = true;
-  btn.textContent = `正在沙箱试跑 ${harness}…`;
-  if (box) {
-    box.hidden = false;
-    box.innerHTML = `<div class="muted" style="font-size:12px">正在通过正式公用 Docker 沙箱链路试跑 ${esc(harness)}（校验授权 → 启动隔离容器 → 调用公用模型 → 核验回传产物，约需 15–45 秒）…</div>`;
-  }
-  try {
-    const res = await api("/vernal-api/runtime/public-pool/smoke-test", {
-      method: "POST",
-      body: JSON.stringify({ harness }),
-    });
-    renderPublicSmokeResult(res);
-    toast(res.ok ? `公用沙箱 ${harness} 试跑全部通过 ✓（Run ${res.run_id?.slice(0, 12) || ""}）` : `沙箱试跑失败：${res.error || "见逐项详情"}`);
-    await refresh();
-  } catch (err) {
-    toast(`沙箱试跑失败：${err.message}`);
-    if (box) {
-      box.hidden = false;
-      box.innerHTML = `<div class="vset-check-row err"><i></i><span>试跑请求失败：${esc(err.message)}</span></div>`;
-    }
-  } finally {
-    btn.disabled = false;
-    btn.textContent = orig;
-  }
-}
-
-$("btn-smoke-public-dsh")?.addEventListener("click", (e) => runPublicPoolSmoke("dsh", e.currentTarget));
-$("btn-smoke-public-opencode")?.addEventListener("click", (e) => runPublicPoolSmoke("opencode", e.currentTarget));
 
 $("btn-authorize-pool-project")?.addEventListener("click", async (e) => {
   const btn = e.currentTarget;
   btn.disabled = true;
   try {
     const res = await api("/vernal-api/runtime/public-pool/authorize-project", { method: "POST" });
-    toast(res.already ? `公用账号 ${res.service_login} 已在当前项目成员中` : `已授权公用账号 ${res.service_login} 加入当前项目`);
+    toast(res.already ? `公共账号 ${res.service_login} 已在当前项目成员中` : `已授权公共账号 ${res.service_login}`);
     await refresh();
   } catch (err) {
     toast(`授权失败：${err.message}`);
@@ -1000,122 +625,44 @@ $("btn-authorize-pool-project")?.addEventListener("click", async (e) => {
     btn.disabled = false;
   }
 });
-$("btn-sync-personal-dsh")?.addEventListener("click", async (e) => {
-  const btn = e.currentTarget;
-  btn.disabled = true;
-  try {
-    const rawKey = $("pool-deepseek-key")?.value?.trim() || "";
-    const baseUrl = $("pool-deepseek-url")?.value?.trim() || "";
-    const models = [$("pool-model")?.value?.trim(), $("pool-reasoning")?.value?.trim()].filter(Boolean);
-    const res = await api("/vernal-api/credentials/personal-cli", {
-      method: "POST",
-      body: JSON.stringify({
-        provider: "both",
-        api_key: rawKey,
-        base_url: baseUrl,
-        models,
-        use_pool_key: !rawKey,
-      }),
-    });
-    toast(`已为当前账号同步聊天助手凭据（OpenCode + dsh · 模型：${(res.models || []).join("、")}）`);
-    await refresh();
-  } catch (err) {
-    toast(`同步失败：${err.message}`);
-  } finally {
-    btn.disabled = false;
-  }
-});
-$("save-public-pool")?.addEventListener("click", async () => {
-  const payload = {
-    deepseek_base_url: $("pool-deepseek-url")?.value || "",
-    openai_base_url: $("pool-openai-url")?.value || "",
-    default_model: $("pool-model")?.value || "",
-    reasoning_model: $("pool-reasoning")?.value || "",
-  };
-  if ($("pool-deepseek-key")?.value) payload.deepseek_api_key = $("pool-deepseek-key").value;
-  if ($("pool-openai-key")?.value) payload.openai_api_key = $("pool-openai-key").value;
-  try {
-    const saved = await api("/vernal-api/runtime/public-pool", { method: "POST", body: JSON.stringify(payload) });
-    if ($("pool-deepseek-key")) $("pool-deepseek-key").value = "";
-    if ($("pool-openai-key")) $("pool-openai-key").value = "";
-    await refresh();
-    toast(saved.setup_message || (saved.service_login ? `公用额度池已保存（账号：${saved.service_login}）` : "公用额度池配置已保存"));
-  } catch (err) {
-    toast(err.message);
-  }
-});
-$("copy-runner-command")?.addEventListener("click", async () => {
-  try {
-    const res = await api("/vernal-api/runner/connect", { method: "POST" });
-    const field = $("runner-command");
-    if (field) {
-      field.hidden = false;
-      field.value = res.command;
-      field.select();
-    }
-    if (navigator.clipboard && window.isSecureContext) {
-      await navigator.clipboard.writeText(res.command);
-      toast("本机 Runner 接入命令已复制到剪贴板");
-    } else {
-      toast("请复制输入框中的命令并在终端执行");
-    }
-  } catch (err) {
-    toast(err.message);
-  }
-});
+
 $("agent-config-form")?.addEventListener("submit", async (event) => {
   event.preventDefault();
-  const submitBtns = [$("btn-agent-save"), ...Array.from(root().querySelectorAll("[data-vset-save]"))].filter(Boolean);
+  const btn = $("btn-agent-save");
   const syncAlert = $("vset-sync-alert");
   if (syncAlert) {
     syncAlert.hidden = true;
     syncAlert.innerHTML = "";
   }
-  submitBtns.forEach((b) => (b.disabled = true));
+  if (btn) btn.disabled = true;
   try {
+    const pool = $("cfg-pool")?.value || "local_runner";
+    const [harness, model] = ($("cfg-default-model")?.value || "auto::").split("::");
     const res = await api("/vernal-api/agent/config", {
       method: "POST",
       body: JSON.stringify({
-        process_template: $("cfg-process-template")?.value || "legacy",
-        review_policy: $("cfg-review-policy")?.value || "off",
-        doc_profile: $("cfg-doc-profile")?.value || "default",
-        ci_provider: $("cfg-ci-provider")?.value || "none",
-        execution_pool: $("cfg-pool")?.value || "auto",
-        ...Object.fromEntries(nativeAssignments.filter(([id,key]) => Number($(id)?.value || 0) !== Number(state.settings[key] || 0))
-          .map(([id,key]) => [key, Number($(id)?.value || 0)])),
-        harness: $("cfg-harness")?.value || "auto",
-        model: $("cfg-model")?.value || "",
-        max_concurrency: Number($("cfg-concurrency")?.value || 2),
-        director_harness: $("cfg-director-harness")?.value || "",
-        coder_harness: $("cfg-coder-harness")?.value || "",
-        qa_harness: $("cfg-qa-harness")?.value || "",
-        director_model: $("cfg-director-model")?.value || "",
-        coder_model: $("cfg-coder-model")?.value || "",
-        qa_model: $("cfg-qa-model")?.value || "",
+        execution_pool: pool,
+        harness: harness || "auto",
+        model: model || "",
       }),
     });
     $("agent-config-form")._editing = false;
-    const wfVer = res.workflow_version ? ` v${res.workflow_version}` : "";
     if (res.synced_loopforge === false && res.sync_error) {
-      toast(`配置已保存，但底层工作流同步失败：${res.sync_error}`);
+      toast(`配置已保存，工作流同步失败：${res.sync_error}`);
       if (syncAlert) {
         syncAlert.hidden = false;
-        syncAlert.innerHTML = `<span><strong>配置已保存，但工作流同步失败：</strong>${esc(res.sync_error)}</span> <button type="button" class="btn btn-xs" id="btn-retry-wf-sync">重试同步工作流</button>`;
+        syncAlert.innerHTML = `<span>配置已保存，工作流同步失败：${esc(res.sync_error)}</span> <button type="button" class="btn btn-xs" id="btn-retry-wf-sync">重试同步</button>`;
         $("btn-retry-wf-sync")?.addEventListener("click", () => $("agent-config-form")?.requestSubmit());
       }
-    } else if (res.synced_loopforge) {
-      toast(
-        `配置已保存，工作流已同步（${res.workflow_id || "SOP"}${wfVer} · 总监=${res.effective.director_harness}, 编码=${res.effective.coder_harness}）`
-      );
     } else {
-      toast(`本地配置已保存（总监=${res.effective.director_harness}, 编码=${res.effective.coder_harness}, 审查=${res.effective.qa_harness}）`);
+      toast("执行池与默认模型设置已保存");
     }
     await refresh();
     if (activeView === "runtime") await refreshRuntimePanel(refresh);
   } catch (err) {
     toast(`保存失败：${err.message}`);
   } finally {
-    submitBtns.forEach((b) => (b.disabled = false));
+    if (btn) btn.disabled = false;
   }
 });
 
@@ -1141,18 +688,6 @@ $("wish-form")?.addEventListener("submit", async (event) => {
   }
 });
 
-$("collaboration-mode")?.addEventListener("change", async (event) => {
-  const mode = event.target.value;
-  try {
-    await api("/vernal-api/runtime/config", { method: "POST", body: JSON.stringify({ collaboration_mode: mode }) });
-    await refresh();
-  } catch (err) {
-    event.target.value = state?.settings?.collaboration_mode || "git";
-    toast(err.message);
-  }
-});
-
-// 按需动态加载 Phase 1 扩展模块（若已存在则自动挂载到对应视图容器）
 Promise.allSettled([
   import("./pipeline.js").then((m) => m.initPipelineModule?.({ registerViewHooks, refresh, switchView })),
   import("./docs-center.js").then((m) => m.initDocsCenterModule?.({ registerViewHooks, refresh })),

@@ -3,33 +3,9 @@ import { $, ROLE_NAMES, esc, fmtElapsed } from "./api.js";
 export function renderGoalBar(state) {
   const bar = $("goal-bar");
   if (!bar || !state) return;
-  // 若已加载标准化七阶段步进条数据，则由 pipeline stepper 主导显示，隐藏旧版简略条
-  if (bar.dataset.replacedByStepper === "1") return;
-  const ms = state.milestones || [];
-  const merged = ms.filter((m) => m.status === "MERGED").length;
-  const sliceCnt = state.slices ?? state.slices_count ?? 0;
-  const steps = [
-    { label: `1. 需求与资料 (${sliceCnt})`, done: sliceCnt > 0, active: state.status === "CREATED" },
-    { label: `2. 架构评审 (${state.council_count || 0})`, done: Boolean(state.has_prd), active: state.planning && !state.has_prd },
-    {
-      label: `3. 蓝图拆解 (${(state.squads || []).length} 组)`,
-      done: ["PLANNED", "APPROVED", "RUNNING", "STALLED", "COMPLETED"].includes(state.status),
-      active: state.planning && Boolean(state.has_prd),
-    },
-    {
-      label: `4. 并行实现与验证 (${merged}/${ms.length} 里程碑)`,
-      done: state.status === "COMPLETED",
-      active: ["APPROVED", "RUNNING", "STALLED"].includes(state.status),
-    },
-    { label: "5. 审查与集成交付", done: state.status === "COMPLETED", active: false },
-  ];
-  bar.innerHTML = steps
-    .map(
-      (s, i) =>
-        `<span class="gstep ${s.done ? "done" : s.active ? "active" : ""}">${s.done ? "✓ " : ""}${esc(s.label)}</span>` +
-        (i < steps.length - 1 ? `<span class="garrow">→</span>` : "")
-    )
-    .join("");
+  // V2 五步主轴已全面替代旧版顶部简略进度条
+  bar.hidden = true;
+  bar.innerHTML = "";
 }
 
 export function renderRoster(state, onSelectTask) {
@@ -69,12 +45,25 @@ export function renderRoster(state, onSelectTask) {
   });
 }
 
+const SQUAD_TASK_STATUS = {
+  BLOCKED: "等待前置",
+  READY: "就绪排队",
+  IN_PROGRESS: "编码中",
+  VERIFYING: "验证中",
+  REVIEWING: "审查中",
+  AWAITING_HUMAN_REVIEW: "待人工审查",
+  APPROVED: "已通过",
+  MERGED: "已合入",
+  FUSED: "执行异常",
+  CANCELLED: "已取消",
+};
+
 export function renderSquadColumns(state, onSelectTask) {
   const el = $("squad-columns");
   if (!el || !state) return;
   const tasks = state.tasks || [];
   if (!tasks.length) {
-    el.innerHTML = `<div class="card empty-hint">尚无研发任务。完成需求输入后点击右上角「开始立项评审」自动划分研发组与任务看板。</div>`;
+    el.innerHTML = `<div class="card empty-hint">尚无研发任务。在研发工作台完成需求评估并确认方案后，此处将按模块展示任务看板。</div>`;
     return;
   }
   const squadsById = new Map((state.squads || []).map((s) => [s.squad_id, s]));
@@ -104,7 +93,7 @@ export function renderSquadColumns(state, onSelectTask) {
           return `<div class="task-card ${esc(t.status)}" data-task="${esc(t.task_id)}">
             <div class="task-top">
               <span class="task-id">${esc(t.task_id)} · ${esc(t.milestone_id)}</span>
-              <span>${elap} <span class="status-pill ${esc(t.status)}">${esc(t.status)}</span></span>
+              <span>${elap} <span class="status-pill ${esc(t.status)}">${esc(SQUAD_TASK_STATUS[t.status] || t.status)}</span></span>
             </div>
             <div class="task-card-title">${esc(t.title)}</div>
             ${who}

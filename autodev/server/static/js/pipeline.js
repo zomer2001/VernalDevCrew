@@ -1,24 +1,6 @@
 import { $, actorName, api, esc, toast } from "./api.js";
 import { selectStage, setProcessData } from "./stage-drilldown.js";
 
-const STATE_LABELS = {
-  NOT_STARTED: "未开始",
-  IN_PROGRESS: "进行中",
-  WAITING_GATE: "待评审放行",
-  PASSED: "已通过",
-  FAILED: "未通过",
-  SKIPPED: "模板跳过",
-};
-
-const CSS_STATUS = {
-  NOT_STARTED: "",
-  IN_PROGRESS: "ACTIVE",
-  WAITING_GATE: "AWAITING_GATE",
-  PASSED: "PASSED",
-  FAILED: "FAILED",
-  SKIPPED: "",
-};
-
 const BLOCKER_GUIDANCE = {
   TARGET_CHANGED: { text: "文档已有新版本，请审阅当前版本", actionLabel: "查看当前文档", actionView: "council" },
   TARGET_MISSING: { text: "审批目标文档尚未归档，请先生成或归档文档", actionLabel: "打开文档中心", actionView: "council" },
@@ -34,7 +16,24 @@ const BLOCKER_GUIDANCE = {
   CHECKLIST_CRITICAL_FINDINGS: { text: "规格质量检查存在严重问题，请先修订规格", actionLabel: "查看发现并修订", actionView: "council" },
   PREREQUISITES_UNVERIFIED: { text: "交付前置条件尚未提供核验依据", actionLabel: "补充核验依据", actionView: "council" },
   CONSTITUTION_MISSING: { text: "尚未建立项目宪章", actionLabel: "前往需求面板", actionView: "council" },
+  LITE_BUNDLE_STALE: { text: "轻量规划组合已变更，请重新生成后再审批", actionLabel: "前往需求面板", actionView: "council" },
   PERMISSION_DENIED: { text: "材料已齐全，但当前账号缺少审批角色权限", actionLabel: "", actionView: "" },
+};
+
+export const FIVE_STEPS = [
+  { id: "define", num: "01", name: "明确需求" },
+  { id: "spec", num: "02", name: "审定规格" },
+  { id: "plan", num: "03", name: "确认方案" },
+  { id: "build", num: "04", name: "开发与验证" },
+  { id: "deliver", num: "05", name: "验收交付" },
+];
+
+const STEP_STATUS_META = {
+  DONE: { label: "已完成", cls: "is-done" },
+  ACTIVE: { label: "进行中", cls: "is-active" },
+  WAITING: { label: "待确认", cls: "is-waiting" },
+  FAILED: { label: "需处理", cls: "is-failed" },
+  PENDING: { label: "未开始", cls: "is-pending" },
 };
 
 export function describeGateState(rec) {
@@ -86,133 +85,177 @@ export function renderPendingGateBanner(pendingGate) {
   const rec = pendingGate.rec;
   const info = describeGateState(rec);
   const tagText = !info.contentCurrent ? "版本已变更" : info.canApprove ? "待审阅批准" : "等待前置条件";
-  const actionBtn = info.actionLabel && info.actionView
-    ? `<button type="button" class="btn btn-sm" data-gate-nav="${esc(info.actionView)}">${esc(info.actionLabel)}</button>`
-    : "";
-  return `<div class="inline-form" style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border)" data-gate-blocker-code="${esc(info.code)}">
-          <span class="tag warn">${esc(tagText)}</span>
-          <strong>${esc(pendingGate.gate.name)}</strong>
-          <span class="muted" style="font-size:12px">(${esc(rec.scope_type)}:${esc(rec.scope_id)})</span>
-          <span class="muted">评审版本 v${rec.target_version || 0} · ${esc(info.detail)}</span>
-          ${actionBtn}
-          <input id="quick-gate-comment" type="text" placeholder="签署评审意见（豁免必填）…" />
-          <button type="button" class="btn btn-primary btn-sm" ${info.canApprove ? "" : "disabled"} data-gate-decide="pass" data-gate-rec="${rec.record_id}" data-gate-round="${rec.round}" data-gate-sha="${esc(rec.target_sha || "")}">批准放行</button>
-          <button type="button" class="btn btn-sm" ${info.canWaive ? "" : "disabled"} data-gate-decide="waive" data-gate-rec="${rec.record_id}" data-gate-round="${rec.round}" data-gate-sha="${esc(rec.target_sha || "")}">记录豁免</button>
-        </div>`;
+  const actionBtn =
+    info.actionLabel && info.actionView
+      ? `<button type="button" class="btn btn-sm" data-gate-nav="${esc(info.actionView)}">${esc(info.actionLabel)}</button>`
+      : "";
+  return `<div class="v5-gate-bar" data-gate-blocker-code="${esc(info.code)}">
+    <div class="v5-gate-info">
+      <span class="tag ${info.canApprove ? "warn" : ""}">${esc(tagText)}</span>
+      <strong>${esc(pendingGate.gate.name)}</strong>
+      <span class="muted">v${rec.target_version || 0} · ${esc(info.detail)}</span>
+    </div>
+    <div class="v5-gate-actions">
+      ${actionBtn}
+      <button type="button" class="btn btn-primary btn-sm" ${info.canApprove ? "" : "disabled"} data-gate-decide="pass" data-gate-rec="${rec.record_id}" data-gate-round="${rec.round}" data-gate-sha="${esc(rec.target_sha || "")}">批准放行</button>
+      <details class="v5-waive-disclosure">
+        <summary class="btn btn-sm">豁免</summary>
+        <div class="v5-waive-pop">
+          <input id="quick-gate-comment" type="text" placeholder="填写豁免原因…" />
+          <button type="button" class="btn btn-sm" ${info.canWaive ? "" : "disabled"} data-gate-decide="waive" data-gate-rec="${rec.record_id}" data-gate-round="${rec.round}" data-gate-sha="${esc(rec.target_sha || "")}">确认豁免</button>
+        </div>
+      </details>
+    </div>
+  </div>`;
 }
 
-async function loadAndRenderPipeline(switchView, refresh) {
+export function computeFiveStepStatuses(processData, state, mission) {
+  const byId = new Map((processData?.stages || []).map((s) => [s.id, s]));
+  const tasks = state?.tasks || [];
+  const milestones = state?.milestones || [];
+  const mState = mission?.state || "";
+  const dState = mission?.display_state || "";
+
+  const reqStage = byId.get("requirements");
+  const archStage = byId.get("architecture");
+  const ddStage = byId.get("detailed_design");
+  const implStage = byId.get("implementation");
+  const testStage = byId.get("testing");
+  const revStage = byId.get("code_review");
+  const delivStage = byId.get("integration_delivery");
+
+  const hasTasks = tasks.length > 0;
+  const allTasksDone = hasTasks && tasks.every((t) => ["APPROVED", "MERGED", "CANCELLED"].includes(t.status));
+  const anyTaskActive = tasks.some((t) => ["IN_PROGRESS", "VERIFYING", "REVIEWING"].includes(t.status));
+  const anyTaskFused = tasks.some((t) => t.status === "FUSED");
+  const anyHumanReview = tasks.some((t) => t.status === "AWAITING_HUMAN_REVIEW");
+  const anyAwaitingMerge = milestones.some((m) => m.status === "AWAITING_MERGE");
+  const allMerged = milestones.length > 0 && milestones.every((m) => m.status === "MERGED");
+
+  // 01 明确需求
+  let define = "PENDING";
+  if (hasTasks || ["NEEDS_CHECKLIST", "CHECKLIST_BLOCKED", "WAITING_APPROVAL", "NEEDS_PLAN", "READY_TO_PUBLISH", "PUBLISHED"].includes(mState)) {
+    define = "DONE";
+  } else if (mState === "RUNNING" || dState === "RUNNING" || dState === "REWORKING") {
+    define = "ACTIVE";
+  } else if (["WAITING_ANSWERS", "WAITING_PREREQUISITES"].includes(mState)) {
+    define = "WAITING";
+  } else if (["REWORK_STOPPED", "REVIEW_BLOCKED"].includes(mState) || ["REWORK_EXHAUSTED", "EXECUTION_FAILED"].includes(dState)) {
+    define = "FAILED";
+  } else if (mission || (state?.slices ?? state?.slices_count ?? 0) > 0) {
+    define = reqStage?.status === "PASSED" ? "DONE" : "WAITING";
+  } else if (reqStage?.status === "PASSED") {
+    define = "DONE";
+  } else {
+    define = "WAITING";
+  }
+
+  // 02 审定规格
+  let spec = "PENDING";
+  if (hasTasks || ["NEEDS_PLAN", "READY_TO_PUBLISH", "PUBLISHED"].includes(mState) || reqStage?.status === "PASSED") {
+    spec = "DONE";
+  } else if (mState === "WAITING_APPROVAL" || reqStage?.status === "WAITING_GATE") {
+    spec = "WAITING";
+  } else if (mState === "CHECKLIST_BLOCKED" || (mState === "REVIEW_BLOCKED" && define === "DONE")) {
+    spec = "FAILED";
+  } else if (mState === "NEEDS_CHECKLIST" || (mState === "RUNNING" && mission?.spec_rev_no > 0)) {
+    spec = "ACTIVE";
+  }
+
+  // 03 确认方案
+  let plan = "PENDING";
+  if (hasTasks && (state?.status === "RUNNING" || state?.status === "COMPLETED" || state?.status === "STALLED" || anyTaskActive || allTasksDone)) {
+    plan = "DONE";
+  } else if (mState === "PUBLISHED" && hasTasks) {
+    plan = state?.status === "PLANNED" ? "WAITING" : "DONE";
+  } else if (mState === "READY_TO_PUBLISH" || state?.status === "PLANNED" || archStage?.status === "WAITING_GATE" || ddStage?.status === "WAITING_GATE") {
+    plan = "WAITING";
+  } else if (mState === "NEEDS_PLAN" || state?.planning || archStage?.status === "IN_PROGRESS" || ddStage?.status === "IN_PROGRESS") {
+    plan = "ACTIVE";
+  } else if (state?.status === "APPROVED" && hasTasks) {
+    plan = "WAITING";
+  } else if (archStage?.status === "PASSED" && (!ddStage || ddStage.status === "PASSED" || ddStage.status === "SKIPPED")) {
+    plan = "DONE";
+  }
+
+  // 04 开发与验证
+  let build = "PENDING";
+  if (allTasksDone || state?.status === "COMPLETED" || (implStage?.status === "PASSED" && (!testStage || testStage.status === "PASSED" || testStage.status === "SKIPPED"))) {
+    build = "DONE";
+  } else if (anyTaskFused || state?.status === "STALLED" || implStage?.status === "FAILED" || testStage?.status === "FAILED") {
+    build = "FAILED";
+  } else if (anyTaskActive || state?.scheduler_running || implStage?.status === "IN_PROGRESS" || testStage?.status === "IN_PROGRESS") {
+    build = "ACTIVE";
+  } else if (hasTasks && plan === "DONE") {
+    build = "ACTIVE";
+  }
+
+  // 05 验收交付：仅在存在待人工审查/待合入里程碑、全部开发任务完成或交付阶段实际运行时激活
+  let deliver = "PENDING";
+  if (state?.status === "COMPLETED" || allMerged || delivStage?.status === "PASSED") {
+    deliver = "DONE";
+  } else if (anyHumanReview || anyAwaitingMerge || delivStage?.status === "WAITING_GATE") {
+    deliver = "WAITING";
+  } else if (revStage?.status === "FAILED" || delivStage?.status === "FAILED") {
+    deliver = "FAILED";
+  } else if (allTasksDone || delivStage?.status === "IN_PROGRESS") {
+    deliver = "ACTIVE";
+  }
+
+  return { define, spec, plan, build, deliver };
+}
+
+export function renderFiveStepSpine(el, { processData, state, mission, selectedStepId, onSelect }) {
+  if (!el) return;
+  if (!state || state.workspace_initialized === false) {
+    el.hidden = true;
+    return;
+  }
+  el.hidden = false;
+  const gbar = $("goal-bar");
+  if (gbar) {
+    gbar.dataset.replacedByStepper = "1";
+    gbar.hidden = true;
+  }
+
+  const statuses = computeFiveStepStatuses(processData, state, mission);
+  const stepsHtml = FIVE_STEPS.map((step) => {
+    const stKey = statuses[step.id] || "PENDING";
+    const meta = STEP_STATUS_META[stKey] || STEP_STATUS_META.PENDING;
+    const selected = selectedStepId === step.id;
+    return `<button type="button" class="v5-step ${meta.cls} ${selected ? "is-selected" : ""}" data-pstep-id="${esc(step.id)}" aria-pressed="${selected ? "true" : "false"}">
+      <span class="v5-step-top">
+        <span class="v5-step-num">${step.num}</span>
+        <span class="v5-step-pill ${meta.cls}">${esc(meta.label)}</span>
+      </span>
+      <span class="v5-step-name">${esc(step.name)}</span>
+    </button>`;
+  }).join("");
+
+  el.innerHTML = `<nav class="v5-spine" aria-label="研发五步流程">${stepsHtml}</nav>`;
+
+  el.querySelectorAll("[data-pstep-id]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      onSelect ? onSelect(btn.dataset.pstepId) : selectStage(btn.dataset.pstepId, { userInitiated: true });
+    });
+  });
+}
+
+async function loadAndRenderPipeline(state, switchView, refresh) {
   const el = $("pipeline-stepper");
   if (!el) return;
   try {
     const data = await api("/vernal-api/process");
-    const stages = data.stages || [];
-    if (!stages.length) {
-      el.hidden = true;
-      return;
-    }
-    el.hidden = false;
-    const gbar = $("goal-bar");
-    if (gbar) {
-      gbar.dataset.replacedByStepper = "1";
-      gbar.hidden = true;
-    }
-
-    const pendingGates = [];
-    for (const s of stages) {
-      for (const g of s.gates || []) {
-        const latest = new Map();
-        for (const rec of g.records || []) {
-          const key = `${rec.scope_type}:${rec.scope_id}`;
-          if (!latest.has(key) || latest.get(key).round < rec.round) latest.set(key, rec);
-        }
-        for (const rec of latest.values()) {
-          if (["PENDING", "STALE"].includes(rec.status) || (["PASSED", "WAIVED"].includes(rec.status) && rec.approval_valid === false)) {
-            pendingGates.push({ stage: s, gate: g, rec });
-          }
-        }
-      }
-    }
-
-    const stepsHtml = stages
-      .map((s, idx) => {
-        const cls = CSS_STATUS[s.status] || "";
-        const badge = s.pending_count > 0 ? ` · ${s.pending_count} 待办` : "";
-        return `<button type="button" class="pstep ${cls}" data-pstep-id="${esc(s.id)}">
-          <span class="pstep-idx">S${idx + 1} · ${esc(STATE_LABELS[s.status] || s.status)}${esc(badge)}</span>
-          <span class="pstep-name">${esc(s.name)}</span>
-        </button>`;
-      })
-      .join("");
-
-    const pendingBanner = pendingGates.length ? renderPendingGateBanner(pendingGates[0]) : "";
-
-    el.innerHTML = `
-      <div class="pipeline-stepper-head">
-        <div>
-          <strong style="font-size:13.5px">工程阶段导航 · ${esc(data.template?.name || "Legacy")}</strong>
-          <span class="muted" style="font-size:12px;margin-left:8px">点击任意阶段 S1–S7 原地展开详情与实时执行流</span>
-        </div>
-        <span class="tag ${data.needs_you > 0 ? "warn" : "ok"}">${data.needs_you > 0 ? `${data.needs_you} 项待确认` : "流程正常"}</span>
-      </div>
-      <div class="pipeline-steps-row">${stepsHtml}</div>
-      ${pendingBanner}
-    `;
-
-    el.querySelectorAll("[data-pstep-id]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        selectStage(btn.dataset.pstepId, { userInitiated: true });
-      });
-    });
-
     setProcessData(data);
-
-    el.querySelectorAll("[data-gate-nav]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        switchView?.(btn.dataset.gateNav);
-      });
-    });
-
-    el.querySelectorAll("[data-gate-decide]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const decision = btn.dataset.gateDecide;
-        const recId = Number(btn.dataset.gateRec);
-        const expectedRound = Number(btn.dataset.gateRound);
-        const comment = $("quick-gate-comment")?.value?.trim() || "";
-        if (decision === "waive" && !comment) {
-          toast("豁免门禁必须填写豁免原因");
-          return;
-        }
-        btn.disabled = true;
-        try {
-          await api(`/vernal-api/gates/${recId}/decide`, {
-            method: "POST",
-            body: JSON.stringify({
-              decision,
-              comment,
-              expected_round: expectedRound,
-              expected_sha: btn.dataset.gateSha,
-              actor: actorName(),
-            }),
-          });
-          toast(decision === "pass" ? "阶段门禁已批准放行" : "阶段门禁已记录豁免");
-          await refresh?.();
-        } catch (err) {
-          toast(`门禁决策失败：${err.message}`);
-        } finally {
-          btn.disabled = false;
-        }
-      });
-    });
   } catch {
-    el.hidden = true;
+    setProcessData(null);
   }
 }
 
 export function initPipelineModule({ registerViewHooks, refresh, switchView }) {
   registerViewHooks({
-    onOverviewRender: (_state) => {
-      loadAndRenderPipeline(switchView, refresh);
+    onOverviewRender: (state) => {
+      loadAndRenderPipeline(state, switchView, refresh);
     },
   });
 }

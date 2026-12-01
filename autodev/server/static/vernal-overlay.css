@@ -1,21 +1,20 @@
-/* Vernal Precision Engineering Blueprint Overlay
- * 统一单壳层设计令牌与导航收敛：
- * 1. 全局浅色/深色双主题设计令牌（Cobalt #1d4ed8 + Teal #0d9488）
- * 2. 注入 Vernal 五大统一工程模块（流水线总控 / 架构与设计 / 研发看板 / 审查与交付 / 系统设置）
- * 3. 项目扩展入口与原生导航并列显示
+/* Vernal Workbench V2 Overlay
+ * 1. 三级表面层次设计令牌（中性画布 / 浮起模块卡片 / 内凹内容井，无点阵网格与多段渐变噪点）
+ * 2. 注入 Vernal 单舞台五步工作台及配套导航
+ * 3. 与 LoopForge 原生壳层安全隔离（全部组件样式来自 vernal-stage.css）
  */
-@import url("/vernal-static/vernal-stage.css?v=20261125v20");
+@import url("/vernal-static/vernal-stage.css?v=20261128v2");
 
 :root,
 html[data-theme="light"] {
-  --hui-accent: #1d4ed8 !important;
-  --hui-accent-hover: #1e40af !important;
+  --hui-accent: #2563eb !important;
+  --hui-accent-hover: #1d4ed8 !important;
   --hui-accent-soft: #eff6ff !important;
-  --hui-canvas: #f8fafc !important;
-  --hui-soft: #f1f5f9 !important;
+  --hui-canvas: #f3f4f6 !important;
+  --hui-soft: #f8fafc !important;
   --hui-surface: #ffffff !important;
-  --hui-stage: #f1f5f9 !important;
-  --hui-border: #e2e8f0 !important;
+  --hui-stage: #f3f4f6 !important;
+  --hui-border: #e5e7eb !important;
   --hui-border-soft: #f1f5f9 !important;
   --hui-border-strong: #cbd5e1 !important;
   --hui-text: #0f172a !important;
@@ -23,57 +22,52 @@ html[data-theme="light"] {
   --hui-muted: #64748b !important;
   --hui-info: #0284c7 !important;
   --hui-success: #059669 !important;
-  --blue: #1d4ed8 !important;
-  --blue-dim: #1e40af !important;
-  --blue-soft: rgba(29, 78, 216, 0.10) !important;
-  --accent-gradient: linear-gradient(135deg, #1d4ed8 0%, #0284c7 55%, #0d9488 100%) !important;
-  --accent-gradient-soft: linear-gradient(135deg, rgba(29, 78, 216, 0.10), rgba(13, 148, 136, 0.08)) !important;
+  --blue: #2563eb !important;
+  --blue-dim: #1d4ed8 !important;
+  --blue-soft: rgba(37, 99, 235, 0.10) !important;
+  --accent-gradient: #2563eb !important;
+  --accent-gradient-soft: rgba(37, 99, 235, 0.08) !important;
 }
 
 html[data-theme="dark"] {
   --hui-accent: #60a5fa !important;
   --hui-accent-hover: #93c5fd !important;
-  --hui-accent-soft: rgba(59, 130, 246, 0.18) !important;
-  --hui-canvas: #0b1120 !important;
-  --hui-soft: #111827 !important;
-  --hui-surface: #131c2e !important;
-  --hui-stage: #0f172a !important;
-  --hui-border: #1e293b !important;
-  --hui-border-soft: #172033 !important;
-  --hui-border-strong: #334155 !important;
+  --hui-accent-soft: rgba(59, 130, 246, 0.16) !important;
+  --hui-canvas: #0b0f17 !important;
+  --hui-soft: #0f1522 !important;
+  --hui-surface: #131926 !important;
+  --hui-stage: #0b0f17 !important;
+  --hui-border: rgba(255, 255, 255, 0.08) !important;
+  --hui-border-soft: rgba(255, 255, 255, 0.05) !important;
+  --hui-border-strong: rgba(255, 255, 255, 0.16) !important;
   --hui-text: #f1f5f9 !important;
   --hui-secondary: #cbd5e1 !important;
   --hui-muted: #94a3b8 !important;
   --blue: #60a5fa !important;
   --blue-dim: #3b82f6 !important;
   --blue-soft: rgba(96, 165, 250, 0.16) !important;
-  --accent-gradient: linear-gradient(135deg, #2563eb 0%, #0d9488 100%) !important;
+  --accent-gradient: #2563eb !important;
 }
 
-/* ---------- 登录页工程蓝图样式 ---------- */
+/* ---------- 登录页纯净表面 ---------- */
 body.login-page {
-  background-color: #f8fafc !important;
-  background-image:
-    radial-gradient(rgba(148, 163, 184, 0.36) 1px, transparent 1px),
-    linear-gradient(180deg, rgba(239, 246, 255, 0.65) 0%, rgba(248, 250, 252, 0.92) 100%) !important;
-  background-size: 20px 20px, 100% 100% !important;
+  background: #f3f4f6 !important;
 }
 html[data-theme="dark"] body.login-page {
-  background-color: #0b1120 !important;
-  background-image: radial-gradient(rgba(148, 163, 184, 0.14) 1px, transparent 1px) !important;
-  background-size: 20px 20px !important;
+  background: #0b0f17 !important;
 }
 body.login-page .login-card {
   position: relative;
-  border-top: 3px solid #1d4ed8 !important;
-  box-shadow: 0 18px 48px rgba(15, 23, 42, 0.09) !important;
+  border-radius: 16px !important;
+  border: 1px solid rgba(15, 23, 42, 0.08) !important;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 16px 40px -14px rgba(15, 23, 42, 0.12) !important;
 }
 body.login-page .login-card h1 {
-  letter-spacing: -0.03em;
-  font-weight: 800;
+  letter-spacing: -0.025em;
+  font-weight: 700;
 }
 
-/* 隐藏底层镜像右下角 LoopForge 版本角标，统一 Vernal 品牌 */
+/* 隐藏底层镜像右下角版本角标 */
 .loopforge-build {
   display: none !important;
 }
@@ -82,20 +76,11 @@ body.login-page .login-card h1 {
 .shell-main > .topbar {
   position: relative;
   background: var(--hui-surface, #ffffff) !important;
-}
-.shell-main > .topbar::before {
-  content: "";
-  position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
-  height: 2px;
-  background: linear-gradient(90deg, #1d4ed8 0%, #0284c7 52%, #0d9488 100%);
-  pointer-events: none;
+  border-bottom: 1px solid var(--hui-border, #e5e7eb) !important;
 }
 
 .platform-rail {
-  border-right: 1px solid var(--hui-border, #e2e8f0) !important;
+  border-right: 1px solid var(--hui-border, #e5e7eb) !important;
 }
 
 .vernal-rail-brand {
@@ -107,7 +92,7 @@ body.login-page .login-card h1 {
   padding: 10px 6px 8px;
   margin-bottom: 4px;
   border: 0;
-  border-bottom: 1px solid var(--hui-border, #e2e8f0);
+  border-bottom: 1px solid var(--hui-border, #e5e7eb);
   background: transparent;
   color: var(--hui-text, #0f172a);
   cursor: default;
@@ -127,10 +112,10 @@ body.login-page .login-card h1 {
   width: 24px;
   height: 24px;
   border-radius: 7px;
-  background: var(--accent-gradient, linear-gradient(135deg, #1d4ed8, #0d9488));
+  background: #2563eb;
   color: #ffffff;
   font-size: 13px;
-  font-weight: 800;
+  font-weight: 700;
   flex-shrink: 0;
 }
 #platformRail {
@@ -143,7 +128,6 @@ body.login-page .login-card h1 {
 }
 .vernal-brand-name { font-size: 11px; line-height: 1.2; white-space: nowrap; font-weight: 700; }
 
-/* 左侧全部图标（含原生导航与底部按钮）统一显示图标 + 中文短名称 */
 #platformRail .rail-nav .rail-btn,
 #platformRail .rail-bottom .rail-btn {
   box-sizing: border-box;
@@ -191,7 +175,7 @@ body.login-page .login-card h1 {
   height: 1px;
   margin: 6px auto;
   border: 0;
-  background: var(--hui-border, #e2e8f0);
+  background: var(--hui-border, #e5e7eb);
 }
 
 .rail-btn.vernal-nav {
@@ -199,7 +183,7 @@ body.login-page .login-card h1 {
 }
 .rail-btn.vernal-nav.active {
   background: var(--hui-accent-soft, #eff6ff) !important;
-  color: var(--hui-accent, #1d4ed8) !important;
+  color: var(--hui-accent, #2563eb) !important;
   font-weight: 600 !important;
 }
 .rail-btn.vernal-nav.active::before {
@@ -210,7 +194,7 @@ body.login-page .login-card h1 {
   bottom: 8px;
   width: 3px;
   border-radius: 3px;
-  background: linear-gradient(180deg, #1d4ed8, #0d9488);
+  background: var(--hui-accent, #2563eb);
 }
 
 .vernal-rail-badge {
@@ -221,7 +205,7 @@ body.login-page .login-card h1 {
   height: 16px;
   padding: 0 4px;
   border-radius: 999px;
-  background: #1d4ed8;
+  background: #2563eb;
   color: #ffffff;
   font-size: 11px;
   font-weight: 700;
@@ -256,15 +240,15 @@ body.login-page .login-card h1 {
   align-items: center;
   gap: 7px;
   height: 30px;
-  padding: 0 11px;
+  padding: 0 12px;
   border-radius: 999px;
   border: 1px solid #bfdbfe;
   background: #eff6ff;
-  color: #1e40af;
+  color: #1d4ed8;
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
-  transition: all 0.16s ease;
+  transition: background 0.16s ease, border-color 0.16s ease;
   white-space: nowrap;
 }
 .vernal-topbar-pill:hover {
@@ -281,20 +265,19 @@ body.login-page .login-card h1 {
   background: #f59e0b;
 }
 html[data-theme="dark"] .vernal-topbar-pill {
-  background: rgba(37, 99, 235, 0.18);
-  border-color: rgba(96, 165, 250, 0.35);
+  background: rgba(37, 99, 235, 0.16);
+  border-color: rgba(96, 165, 250, 0.34);
   color: #bfdbfe;
 }
 
-/* ---------- Vernal 主舞台宿主 ---------- */
+/* ---------- Vernal 主舞台宿主（纯净画布，无点阵网格） ---------- */
 #vernalStage {
   display: none;
   height: calc(100vh - 56px);
   height: calc(100dvh - 56px);
   overflow-y: auto;
-  background-color: var(--bg, #f8fafc);
-  background-image: radial-gradient(var(--grid-dot, rgba(148, 163, 184, 0.28)) 1px, transparent 1px);
-  background-size: 22px 22px;
+  background-color: var(--bg, #f3f4f6);
+  background-image: none !important;
   padding: 0;
 }
 
@@ -315,22 +298,22 @@ html[data-theme="dark"] .vernal-topbar-pill {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 12px 24px;
-  background: var(--toolbar-bg, rgba(255, 255, 255, 0.92));
+  padding: 12px 28px;
+  background: var(--toolbar-bg, rgba(255, 255, 255, 0.94));
   backdrop-filter: blur(8px);
-  border-bottom: 1px solid var(--border, #e2e8f0);
+  border-bottom: 1px solid var(--border, #e5e7eb);
 }
 html[data-theme="dark"] #vernalStage .vernal-toolbar {
-  --toolbar-bg: rgba(19, 28, 46, 0.92);
+  --toolbar-bg: rgba(19, 25, 38, 0.94);
 }
 
 #vernalStage .vernal-subtabs {
   display: inline-flex;
   gap: 4px;
-  padding: 3px;
-  background: var(--surface-subtle, #f1f5f9);
-  border: 1px solid var(--border, #e2e8f0);
-  border-radius: 8px;
+  padding: 4px;
+  background: var(--surface-subtle, #f8fafc);
+  border: 1px solid var(--border, #e5e7eb);
+  border-radius: 10px;
   max-width: 100%;
   flex-wrap: wrap;
 }
@@ -340,8 +323,8 @@ html[data-theme="dark"] #vernalStage .vernal-toolbar {
   border: 0;
   background: transparent;
   color: var(--text-secondary, #475569);
-  padding: 5px 11px;
-  border-radius: 6px;
+  padding: 6px 12px;
+  border-radius: 7px;
   font-size: 13px;
   font-weight: 600;
   cursor: pointer;
@@ -349,29 +332,24 @@ html[data-theme="dark"] #vernalStage .vernal-toolbar {
 }
 #vernalStage .v-tab-btn.active {
   background: var(--surface, #ffffff);
-  color: var(--primary, #1d4ed8);
+  color: var(--primary, #2563eb);
   box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
 }
 
 #vernalStage .vernal-body {
-  padding: 20px 24px 56px;
-  max-width: 1480px;
+  padding: 24px 28px 64px;
+  max-width: 1380px;
   margin: 0 auto;
 }
 #vernalStage.vernal-hero-active .vernal-body {
   display: none !important;
 }
 #vernalStage .overview-grid {
-  gap: 20px;
+  gap: 24px;
 }
 #vernalStage .card {
-  padding: 18px 20px;
-  border-radius: 12px;
-}
-#vernalStage .goal-bar:not(:empty) {
-  margin-bottom: 16px;
-  border-radius: 10px;
-  border: 1px solid var(--border, #e2e8f0);
+  padding: 22px 24px;
+  border-radius: 16px;
 }
 #vernalStage .drawer {
   z-index: 10020 !important;
@@ -413,7 +391,7 @@ html[data-theme="dark"] #vernalStage .vernal-toolbar {
 #vernalStage .timeline-source select { min-width: 0; max-width: 100%; }
 #vernalStage #history-status { margin: 6px 0 10px; }
 #vernalStage #history-older { align-self: flex-start; margin-top: 8px; }
-#vernalStage .ev-link { padding: 0; background: none; border: 0; font: inherit; color: var(--primary, #1d4ed8); }
+#vernalStage .ev-link { padding: 0; background: none; border: 0; font: inherit; color: var(--primary, #2563eb); }
 #vernalStage .ev-head { flex-wrap: wrap; }
 #vernalStage .ev-head time { white-space: nowrap; }
 @media (max-width: 1120px) {

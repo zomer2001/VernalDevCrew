@@ -28,61 +28,13 @@ export function initLauncher({ onProjectReady, onSwitchView }) {
 
   let activeMode = "scratch";
   let bindingProject = "";
-  const bindingFields = () => bindingProject ? { project_id: bindingProject, bind_existing: true } : {};
+  const bindingFields = () => (bindingProject ? { project_id: bindingProject, bind_existing: true } : {});
   let localSubMode = "host";
   let currentHostPath = "";
   let selectedHostPath = "";
-  let selectedRoute = { pool: "local_runner", harness: "auto" };
   const dismissedProjects = new Set();
   let pendingScratchDocs = [];
   let pendingImportFiles = [];
-
-  function updateRouteSummary() {
-    const meta = $("launch-route-live-meta");
-    if (!meta) return;
-    const st = window.__vernalLastState || null;
-    const rs = st?.runner_summary || {};
-    const pub = rs.pools?.public_docker || {};
-    const localHosts = (rs.pools?.local_runner?.runner_names || rs.runner_names || []).filter(Boolean);
-    const pubModel = pub.default_model || "尚未配置";
-    if (selectedRoute.pool === "public_docker") {
-      const hName = selectedRoute.harness === "opencode" ? "OpenCode" : "DeepSeek Harness (dsh)";
-      meta.textContent = `生效机器：公用 Docker 沙箱 · 执行器：${hName} · 模型：${pubModel}（公用池额度）`;
-    } else if (selectedRoute.pool === "local_runner") {
-      meta.textContent = `生效机器：${localHosts.length ? localHosts.join("、") : "等待本机 Runner"} · 执行器：按执行机上报能力选择（本机登录态）`;
-    } else {
-      meta.textContent = `智能自动：优先本机（${localHosts.join("、") || "检测中"}），离线时回退公用沙箱（${pubModel}）`;
-    }
-  }
-
-  function setRoute(pool, harness) {
-    selectedRoute = { pool: pool || "auto", harness: harness || "auto" };
-    $("launch-route-picker")?.querySelectorAll("[data-route-pool]").forEach((btn) => {
-      const on = btn.dataset.routePool === selectedRoute.pool && btn.dataset.routeHarness === selectedRoute.harness;
-      btn.classList.toggle("active", on);
-      btn.setAttribute("aria-checked", on ? "true" : "false");
-    });
-    updateRouteSummary();
-  }
-
-  function setScratchCollab(val) {
-    const mode = val === "git" ? "git" : "files";
-    if ($("launch-scratch-collab")) $("launch-scratch-collab").value = mode;
-    $("launch-scratch-collab-seg")?.querySelectorAll("[data-collab-val]").forEach((btn) => {
-      const on = btn.dataset.collabVal === mode;
-      btn.classList.toggle("active", on);
-      btn.setAttribute("aria-checked", on ? "true" : "false");
-    });
-  }
-
-  $("launch-route-picker")?.addEventListener("click", (e) => {
-    const btn = e.target.closest("[data-route-pool]");
-    if (btn) setRoute(btn.dataset.routePool, btn.dataset.routeHarness);
-  });
-  $("launch-scratch-collab-seg")?.addEventListener("click", (e) => {
-    const btn = e.target.closest("[data-collab-val]");
-    if (btn) setScratchCollab(btn.dataset.collabVal);
-  });
 
   function setMode(mode) {
     activeMode = mode;
@@ -140,7 +92,6 @@ export function initLauncher({ onProjectReady, onSwitchView }) {
     if ($("wish-form")) $("wish-form").hidden = true;
     panel.hidden = false;
     setDisplayMode(kind);
-    updateRouteSummary();
     setMode(mode || activeMode);
   }
 
@@ -163,8 +114,8 @@ export function initLauncher({ onProjectReady, onSwitchView }) {
       const q = targetPath ? `?path=${encodeURIComponent(targetPath)}` : "";
       const data = await api(`/vernal-api/host/dirs${q}`);
       if (!data.available) {
-        if (statusEl) statusEl.textContent = data.note || "未挂载宿主机目录，请切换到「浏览器上传文件夹」";
-        if (listEl) listEl.innerHTML = `<div class="empty-hint">未检测到挂载目录，可切换到上方「浏览器上传文件夹」。</div>`;
+        if (statusEl) statusEl.textContent = data.note || "未挂载宿主机目录，请切换到上传本地文件夹";
+        if (listEl) listEl.innerHTML = `<div class="empty-hint">未检测到挂载目录，可切换到上方上传本地文件夹。</div>`;
         return;
       }
       currentHostPath = data.current;
@@ -172,7 +123,7 @@ export function initLauncher({ onProjectReady, onSwitchView }) {
       if (pathInput && !pathInput._edited) pathInput.value = selectedHostPath;
       const branchHint = data.current_is_git ? ` · 分支 ${data.current_git_branch || "HEAD"}` : "";
       if (statusEl) {
-        statusEl.textContent = `当前路径：${data.current}${branchHint}（授权根目录：${data.display_root}）`;
+        statusEl.textContent = `当前路径：${data.current}${branchHint}`;
       }
       const upBtn = $("btn-host-dir-up");
       if (upBtn) {
@@ -181,7 +132,7 @@ export function initLauncher({ onProjectReady, onSwitchView }) {
       }
       if (!listEl) return;
       if (!data.entries.length) {
-        listEl.innerHTML = `<div class="empty-hint">无子目录，可点击上方「选定当前」直接接入该目录。</div>`;
+        listEl.innerHTML = `<div class="empty-hint">无子目录，可点击上方选定当前直接接入。</div>`;
         return;
       }
       listEl.innerHTML = data.entries
@@ -190,7 +141,6 @@ export function initLauncher({ onProjectReady, onSwitchView }) {
           const badges = [
             ent.is_git ? `<span class="tag ok">Git${ent.git_branch ? " · " + esc(ent.git_branch) : ""}</span>` : `<span class="tag">目录</span>`,
             ent.has_autodev ? `<span class="tag">已接入</span>` : "",
-            ent.has_readme ? `<span class="tag">README</span>` : "",
           ]
             .filter(Boolean)
             .join("");
@@ -273,7 +223,7 @@ export function initLauncher({ onProjectReady, onSwitchView }) {
 
   function populateRepoSelect(sel, repos) {
     sel.innerHTML =
-      `<option value="">-- 从平台已登记仓库快速填充 --</option>` +
+      `<option value="">-- 选择已有仓库 --</option>` +
       repos
         .filter((r) => r && (r.cloneUrl || r.repoUrl || r.url))
         .map((r) => {
@@ -313,11 +263,15 @@ export function initLauncher({ onProjectReady, onSwitchView }) {
       button.disabled = true;
       try {
         const res = await api("/vernal-api/project/resume", {
-          method: "POST", body: JSON.stringify({ project_id: info.project_id }),
+          method: "POST",
+          body: JSON.stringify({ project_id: info.project_id }),
         });
         await finishLaunch(res);
-      } catch (err) { launchError(err, "重试绑定失败", submit); }
-      finally { button.disabled = false; }
+      } catch (err) {
+        launchError(err, "重试绑定失败", submit);
+      } finally {
+        button.disabled = false;
+      }
     });
   }
 
@@ -326,24 +280,14 @@ export function initLauncher({ onProjectReady, onSwitchView }) {
     dismissedProjects.add(res.project_id);
     panel._manualOpen = false;
     close(res.project_id);
-    toast(
-      `项目「${res.name}」已就绪` +
-        (res.branch && res.collaboration_mode === "git" ? `（Git · ${res.branch}）` : "") +
-        (res.delivery_branch_prefix ? ` · 交付分支 ${res.delivery_branch_prefix}<里程碑>` : "") +
-        (res.council_started ? " · 已启动架构评审" : "")
-    );
+    toast(`项目 ${res.name} 已就绪`);
     if (typeof window.vernalSwitchProject === "function") {
       await window.vernalSwitchProject(res.project_id, res.name, { skipSelectApi: true });
     } else if (onProjectReady) {
       await onProjectReady(res);
     }
-    if (res.needs_wish && $("wish-form")) {
-      $("wish-form").hidden = false;
-      $("wish-content")?.focus();
-      toast("空目录已接入，请录入初始需求规格");
-    }
-    if ((res.council_started || res.mission_saved) && onSwitchView) {
-      onSwitchView("council");
+    if (onSwitchView) {
+      onSwitchView("overview");
     }
   }
 
@@ -404,13 +348,22 @@ export function initLauncher({ onProjectReady, onSwitchView }) {
     if (hint) {
       hint.textContent = pendingScratchDocs.length
         ? `已附加 ${pendingScratchDocs.length} 份文档：${pendingScratchDocs.map((d) => d.filename).join("、")}`
-        : "支持附加 .md / .txt / .yaml / .proto 文本规格文档（PDF/DOCX 可放入工作区 inputs/ 摄入）";
+        : "支持拖拽或附带 Markdown / 文本规格文档";
     }
   }
-  $("launch-scratch-docs")?.addEventListener("change", e=>attachDocuments(e.target.files));
+  $("launch-scratch-docs")?.addEventListener("change", (e) => attachDocuments(e.target.files));
   const composer = panel.querySelector(".lf-composer");
-  composer?.addEventListener("dragover", e=>{e.preventDefault();});
-  composer?.addEventListener("drop", async e=>{e.preventDefault();try{await attachDocuments(e.dataTransfer?.files);}catch(err){toast(err.message);}});
+  composer?.addEventListener("dragover", (e) => {
+    e.preventDefault();
+  });
+  composer?.addEventListener("drop", async (e) => {
+    e.preventDefault();
+    try {
+      await attachDocuments(e.dataTransfer?.files);
+    } catch (err) {
+      toast(err.message);
+    }
+  });
 
   $("launch-browser-folder")?.addEventListener("change", async (e) => {
     pendingImportFiles = [];
@@ -458,10 +411,10 @@ export function initLauncher({ onProjectReady, onSwitchView }) {
   $("form-launch-scratch")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     const btn = $("btn-submit-scratch");
-    const origTxt = btn?.textContent || "创建项目并开始";
+    const origTxt = btn?.textContent || "创建项目";
     if (btn) {
       btn.disabled = true;
-      btn.textContent = "正在初始化工作区与流水线…";
+      btn.textContent = "正在创建项目…";
     }
     try {
       const res = await api("/vernal-api/project/create", {
@@ -469,16 +422,13 @@ export function initLauncher({ onProjectReady, onSwitchView }) {
         body: JSON.stringify({
           ...bindingFields(),
           guided_delivery: true,
-          intent: $("launch-intent")?.value || "feature",
+          intent: "new_system",
           mode: "scratch",
           name: $("launch-scratch-name").value.trim(),
           wish: $("launch-scratch-wish").value.trim(),
           docs: pendingScratchDocs,
-          collaboration_mode: $("launch-scratch-collab")?.value || "files",
-          process_template: $("launch-scratch-template")?.value || "",
-          execution_pool: selectedRoute.pool,
-          harness: selectedRoute.harness,
-          start_council: Boolean($("launch-scratch-autostart")?.checked),
+          collaboration_mode: "files",
+          start_council: false,
           actor: actorName(),
         }),
       });
@@ -498,14 +448,14 @@ export function initLauncher({ onProjectReady, onSwitchView }) {
     e.preventDefault();
     const localPath = ($("launch-local-path")?.value || selectedHostPath || "").trim();
     if (!localPath) {
-      toast("请先选择或填写本机项目目录");
+      toast("请先选择或填写本地项目目录");
       return;
     }
     const btn = $("btn-submit-local-host");
-    const origTxt = btn?.textContent || "接入该目录";
+    const origTxt = btn?.textContent || "接入目录";
     if (btn) {
       btn.disabled = true;
-      btn.textContent = "正在扫描代码库并建立隔离副本…";
+      btn.textContent = "正在接入目录…";
     }
     try {
       const res = await api("/vernal-api/project/create", {
@@ -513,14 +463,12 @@ export function initLauncher({ onProjectReady, onSwitchView }) {
         body: JSON.stringify({
           ...bindingFields(),
           guided_delivery: true,
-          intent: $("launch-intent")?.value || "feature",
+          intent: "feature",
           mode: "local_folder",
           name: $("launch-local-name")?.value?.trim() || "",
           local_path: localPath,
           wish: $("launch-local-wish")?.value?.trim() || "",
-          execution_pool: selectedRoute.pool,
-          harness: selectedRoute.harness,
-          start_council: Boolean($("launch-local-autostart")?.checked),
+          start_council: false,
           actor: actorName(),
         }),
       });
@@ -542,7 +490,7 @@ export function initLauncher({ onProjectReady, onSwitchView }) {
       return;
     }
     const btn = $("btn-submit-local-browser");
-    const origTxt = btn?.textContent || "导入文件夹并创建";
+    const origTxt = btn?.textContent || "导入并创建";
     if (btn) {
       btn.disabled = true;
       btn.textContent = `正在上传 ${pendingImportFiles.length} 个源码文件…`;
@@ -553,13 +501,11 @@ export function initLauncher({ onProjectReady, onSwitchView }) {
         body: JSON.stringify({
           ...bindingFields(),
           guided_delivery: true,
-          intent: $("launch-intent")?.value || "feature",
+          intent: "feature",
           name: $("launch-browser-name")?.value?.trim() || "导入项目",
           wish: $("launch-browser-wish")?.value?.trim() || "",
           files: pendingImportFiles,
-          execution_pool: selectedRoute.pool,
-          harness: selectedRoute.harness,
-          start_council: Boolean($("launch-browser-autostart")?.checked),
+          start_council: false,
           actor: actorName(),
         }),
       });
@@ -583,10 +529,10 @@ export function initLauncher({ onProjectReady, onSwitchView }) {
       return;
     }
     const btn = $("btn-submit-git");
-    const origTxt = btn?.textContent || "克隆并接入仓库";
+    const origTxt = btn?.textContent || "克隆并接入";
     if (btn) {
       btn.disabled = true;
-      btn.textContent = "正在克隆远端仓库并装配资产…";
+      btn.textContent = "正在克隆远端仓库…";
     }
     try {
       const res = await api("/vernal-api/project/create", {
@@ -594,7 +540,7 @@ export function initLauncher({ onProjectReady, onSwitchView }) {
         body: JSON.stringify({
           ...bindingFields(),
           guided_delivery: true,
-          intent: $("launch-intent")?.value || "feature",
+          intent: "feature",
           mode: "git_repo",
           name: $("launch-git-name")?.value?.trim() || "",
           git_url: gitUrl,
@@ -602,9 +548,7 @@ export function initLauncher({ onProjectReady, onSwitchView }) {
           git_token: $("launch-git-token")?.value?.trim() || "",
           branch: $("launch-git-branch")?.value?.trim() || "",
           wish: $("launch-git-wish")?.value?.trim() || "",
-          execution_pool: selectedRoute.pool,
-          harness: selectedRoute.harness,
-          start_council: Boolean($("launch-git-autostart")?.checked),
+          start_council: false,
           actor: actorName(),
         }),
       });
@@ -626,11 +570,14 @@ export function initLauncher({ onProjectReady, onSwitchView }) {
     window.__vernalCurrentProjectKey = pkey;
     const sliceCnt = state.slices ?? state.slices_count ?? 0;
     const isFreshEmpty =
-      state.status === "CREATED" &&
-      !(state.tasks || []).length &&
-      !(state.council_count > 0) &&
-      !(sliceCnt > 0) &&
-      !state.planning;
+      state.workspace_initialized === false ||
+      (state.status === "CREATED" &&
+        !(state.tasks || []).length &&
+        !(state.council_count > 0) &&
+        !(state.mission_count > 0) &&
+        !(sliceCnt > 0) &&
+        !state.planning &&
+        state.workspace_initialized === false);
     if (isFreshEmpty && !dismissedProjects.has(pkey)) {
       if (panel.hidden) open(activeMode, "hero");
     } else if (!isFreshEmpty && !panel._manualOpen) {

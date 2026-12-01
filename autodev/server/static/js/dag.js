@@ -19,7 +19,7 @@ export function renderDAG(state, onSelectTask) {
   const milestones = state.milestones || [];
 
   if (!tasks.length && !milestones.length) {
-    canvas.innerHTML = `<div class="empty-hint">尚未生成任务拓扑图。完成需求输入后点击右上角「开始立项评审」自动拆解模块与依赖关系。</div>`;
+    canvas.innerHTML = `<div class="empty-hint">尚未生成任务拓扑图。在研发工作台完成需求确认与方案拆解后，此处将自动展示依赖关系。</div>`;
     return;
   }
 

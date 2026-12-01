@@ -16,25 +16,24 @@ function ensureCouncilCodeIntelCard() {
   }
   host = document.createElement("section");
   host.id = "codeintel-trace-host";
-  host.className = "panel";
-  host.style.marginTop = "16px";
+  host.className = "card vov-shell-addon";
   host.innerHTML = `
-    <div class="panel-head">
+    <div class="card-head">
       <div>
-        <h3 style="margin:0;font-size:15px">代码库理解与需求双向追溯矩阵（RTM）</h3>
-        <p class="muted" style="margin:4px 0 0;font-size:12px">基于 Personalized PageRank Repo Map 生成代码百科、只读问答，并核验 SRS 需求到测试用例的闭环覆盖</p>
+        <h3>代码库理解与需求双向追溯矩阵（RTM）</h3>
+        <p class="card-desc">核验功能规格需求到测试用例的闭环覆盖，支持只读问答与导出</p>
       </div>
-      <div class="inline-form" style="gap:8px">
-        <button type="button" class="btn btn-sm" id="btn-gen-wiki">生成代码百科与逆向架构</button>
-        <a class="btn btn-sm" data-trace-export="csv" download>导出追溯 CSV</a>
-        <a class="btn btn-sm" data-trace-export="docx" download>导出追溯 DOCX</a>
+      <div class="btn-group">
+        <button type="button" class="btn btn-sm" id="btn-gen-wiki">生成代码百科</button>
+        <a class="btn btn-sm" data-trace-export="csv" download>导出 CSV</a>
+        <a class="btn btn-sm" data-trace-export="docx" download>导出 DOCX</a>
       </div>
     </div>
-    <div class="inline-form" style="margin:10px 0;gap:8px">
-      <input type="text" id="ask-codebase-input" style="flex:1" placeholder="向存量代码库提问（只读符号图 + 源码行定位），例如：订单状态机在哪里流转？" />
+    <div class="inline-form" style="margin-bottom:14px">
+      <input type="text" id="ask-codebase-input" placeholder="向存量代码库提问（只读符号检索），例如：订单状态机在哪里流转？" />
       <button type="button" class="btn btn-primary btn-sm" id="btn-ask-codebase">提问代码库</button>
     </div>
-    <div id="ask-codebase-result" class="muted" style="font-size:12px;margin-bottom:10px" hidden></div>
+    <div id="ask-codebase-result" class="muted" style="font-size:12.5px;margin-bottom:12px" hidden></div>
     <div id="trace-matrix-box"></div>
   `;
   refreshTraceExportLinks(host);
@@ -73,7 +72,7 @@ function ensureCouncilCodeIntelCard() {
           .slice(0, 5)
           .map((c) => `<li><code>${esc(c.file)}:${c.line}</code> — ${esc(c.snippet)}</li>`)
           .join("");
-        box.innerHTML = `<div style="padding:10px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2)">
+        box.innerHTML = `<div class="v5-well">
           <div><strong>定位文件：</strong>${esc((res.ranked_files || []).join("、") || "无")}</div>
           ${cites ? `<ul style="margin:6px 0 0;padding-left:18px">${cites}</ul>` : ""}
         </div>`;
@@ -135,8 +134,8 @@ async function refreshTraceMatrix() {
 }
 
 async function refreshGovernancePanel() {
-  const mount = $("governance-panel-mount") || $("runtime-panel")?.parentElement;
-  if (!mount) return;
+  const mount = $("governance-panel-mount");
+  if (!mount || mount.classList.contains("hidden")) return;
   let govCard = $("governance-metrics-card");
   if (!govCard) {
     govCard = document.createElement("div");

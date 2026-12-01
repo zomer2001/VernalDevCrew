@@ -1,5 +1,13 @@
 import { $, actorName, api, esc, projectQuerySuffix, toast } from "./api.js";
 
+const MILESTONE_STATUS_LABELS = {
+  PENDING: "进行中",
+  INTEGRATING: "集成验证中",
+  AWAITING_MERGE: "待验收交付",
+  MERGED: "已交付",
+  FAILED: "集成失败",
+};
+
 function deliveryHistory(state, milestoneId) {
   return (state.deliveries || [])
     .filter((d) => d.milestone_id === milestoneId)
@@ -90,36 +98,6 @@ export async function refreshInbox(state, onRefresh, onOpenTask, onOpenReport) {
       toast("蓝图已批准并启动自动研发流水线");
       onRefresh();
     });
-    el.querySelectorAll("[data-lf-approve]").forEach((b) => {
-      b.addEventListener("click", async () => {
-        const rid = b.dataset.lfApprove;
-        try {
-          await api(`/vernal-api/runtime/runs/${encodeURIComponent(rid)}/approve`, {
-            method: "POST",
-            body: JSON.stringify({ comment: $(`lf-note-${rid}`)?.value || "", node_id: b.dataset.node }),
-          });
-          toast(`已批准流程门禁 ${rid.slice(0, 8)}`);
-          onRefresh();
-        } catch (err) {
-          toast(`批准失败：${err.message}`);
-        }
-      });
-    });
-    el.querySelectorAll("[data-lf-reject]").forEach((b) => {
-      b.addEventListener("click", async () => {
-        const rid = b.dataset.lfReject;
-        try {
-          await api(`/vernal-api/runtime/runs/${encodeURIComponent(rid)}/reject`, {
-            method: "POST",
-            body: JSON.stringify({ reason: $(`lf-note-${rid}`)?.value || "需修改", target_node: b.dataset.to, node_id: b.dataset.node }),
-          });
-          toast(`已打回流程门禁 ${rid.slice(0, 8)}`);
-          onRefresh();
-        } catch (err) {
-          toast(`打回失败：${err.message}`);
-        }
-      });
-    });
     el.querySelectorAll("[data-steer]").forEach((b) => {
       b.addEventListener("click", async () => {
         const tid = b.dataset.steer;
@@ -137,7 +115,7 @@ export async function refreshInbox(state, onRefresh, onOpenTask, onOpenReport) {
     el.querySelectorAll("[data-merge]").forEach((b) => {
       b.addEventListener("click", async () => {
         const mid = b.dataset.merge;
-        if (!window.confirm(`确认通过里程碑 ${mid} 验收并写入正式交付产物 / 分支？`)) return;
+        if (!window.confirm(`确认通过里程碑 ${mid} 验收并写入正式交付产物？`)) return;
         const result = await api(`/vernal-api/milestones/${encodeURIComponent(mid)}/merge`, {
           method: "POST",
           body: JSON.stringify({ actor: actorName() }),
@@ -166,7 +144,7 @@ export async function refreshInbox(state, onRefresh, onOpenTask, onOpenReport) {
             return `<div class="adr-card">
               <div class="task-top">
                 <strong>${esc(m.milestone_id)} · ${esc(m.title)}</strong>
-                <span class="btn-group">${ciBadge}<span class="status-pill ${esc(m.status)}">${esc(m.status)}</span></span>
+                <span class="btn-group">${ciBadge}<span class="status-pill ${esc(m.status)}">${esc(MILESTONE_STATUS_LABELS[m.status] || m.status)}</span></span>
               </div>
               <p class="muted">${esc(m.goal)} · 集成命令：<code>${esc(m.integration_cmd || "无")}</code></p>
               ${m.failure_reason ? `<pre>${esc(m.failure_reason)}</pre>` : ""}
@@ -175,13 +153,6 @@ export async function refreshInbox(state, onRefresh, onOpenTask, onOpenReport) {
                 ${m.status === "AWAITING_MERGE" ? `<button type="button" class="btn btn-primary btn-sm" data-m-merge="${esc(m.milestone_id)}">确认验收并交付</button>` : ""}
                 ${m.status === "FAILED" ? `<button type="button" class="btn btn-primary btn-sm" data-m-reint="${esc(m.milestone_id)}">重新执行集成</button>` : ""}
                 ${m.status === "MERGED" && m.preview_entry ? `<a class="btn btn-sm" target="_blank" rel="noopener" href="/vernal-api/preview/${encodeURIComponent(state.project_key)}/${encodeURIComponent(m.milestone_id)}/${m.preview_entry.split("/").map(encodeURIComponent).join("/")}">静态沙箱预览</a>` : ""}
-                ${m.status === "MERGED" && state.settings.collaboration_mode === "files" ? `<details class="inline-details"><summary class="btn btn-sm">推送至 Git</summary>
-                  <div class="inline-form card-mt">
-                    <input data-export-url type="url" placeholder="留空推送至内置 Gitea，或填外部 HTTPS 地址" />
-                    <input data-export-user placeholder="用户名" />
-                    <input data-export-token type="password" autocomplete="new-password" placeholder="访问令牌" />
-                    <button type="button" class="btn btn-primary btn-sm" data-export-release="${esc(m.milestone_id)}">推送分支</button>
-                  </div></details>` : ""}
                 ${deliveryHistory(state, m.milestone_id)}
                 ${m.delivery_branch ? `<code>交付分支 ${esc(m.delivery_branch)}</code>` : ""}
                 ${m.status === "MERGED" && state.settings.collaboration_mode === "files" ? `<a class="btn btn-sm" href="/vernal-api/milestones/${encodeURIComponent(m.milestone_id)}/files.zip${projectQuerySuffix("?")}" download>下载成品包 (ZIP)</a>` : ""}
@@ -213,28 +184,6 @@ export async function refreshInbox(state, onRefresh, onOpenTask, onOpenReport) {
         onRefresh();
       })
     );
-    msEl.querySelectorAll("[data-export-release]").forEach((button) =>
-      button.addEventListener("click", async () => {
-        const panel = button.closest("details");
-        button.disabled = true;
-        try {
-          const info = await api(`/vernal-api/milestones/${encodeURIComponent(button.dataset.exportRelease)}/export-git`, {
-            method: "POST",
-            body: JSON.stringify({
-              url: panel.querySelector("[data-export-url]").value.trim(),
-              username: panel.querySelector("[data-export-user]").value,
-              token: panel.querySelector("[data-export-token]").value,
-            }),
-          });
-          toast(`已推送交付分支 ${info.branch}`);
-        } catch (err) {
-          toast(err.message);
-        } finally {
-          panel.querySelector("[data-export-token]").value = "";
-          button.disabled = false;
-        }
-      })
-    );
     msEl.querySelectorAll("[data-m-report]").forEach((b) =>
       b.addEventListener("click", async () => {
         const r = await api(`/vernal-api/milestones/${encodeURIComponent(b.dataset.mReport)}/report`);
@@ -244,266 +193,87 @@ export async function refreshInbox(state, onRefresh, onOpenTask, onOpenReport) {
   }
 }
 
+/**
+ * 右侧只读服务健康与环境状态面板（不暴露 6 项可编辑 LoopForge 底层连接参数）
+ */
 export async function refreshRuntimePanel(onRefresh) {
   const el = $("runtime-panel");
   if (!el) return;
-  const st = await api("/vernal-api/runtime/status");
-  const lf = st.loopforge || {};
-  const gt = st.gitea || {};
+  try {
+    const st = await api("/vernal-api/runtime/status");
+    const lf = st.loopforge || {};
+    const gt = st.gitea || {};
+    const runners = Number(st.runners_online_count || 0);
+    const wfCount = (st.workflows || []).length;
 
-  const sopsTable = st.workflows?.length
-    ? `<table class="data-table"><thead><tr><th>流水线模板</th><th>标识</th><th>版本</th><th>沙箱</th><th>工序节点数</th></tr></thead><tbody>${st.workflows
-        .map(
-          (w) => `<tr>
-            <td><strong>${esc(w.name)}</strong></td>
-            <td><code>${esc(w.id)}</code></td>
-            <td>v${esc(w.version || 1)}</td>
-            <td><code>${esc(w.sandboxProfileId || "-")}</code></td>
-            <td>${(w.nodes || []).length}</td>
-          </tr>`
-        )
-        .join("")}</tbody></table>`
-    : `<div class="muted">${lf.has_token ? "暂无已注册的流水线模板。" : "绑定登录态后自动加载标准研发工序模板。"}</div>`;
+    const lfTone = lf.reachable && lf.authenticated ? "ok" : lf.reachable ? "warn" : "muted";
+    const lfLabel = lf.reachable && lf.authenticated ? "已就绪" : lf.reachable ? "待同步凭据" : "离线";
+    const lfDetail = lf.authenticated
+      ? `在线执行机 ${runners} 台 · 工序模板 ${wfCount} 套`
+      : lf.reachable
+        ? "底座可达，尚未同步当前账号登录凭据"
+        : `当前运行模式：${st.runtime_backend || "local"}`;
 
-  const runsHtml = st.recent_runs?.length
-    ? `<table class="data-table"><thead><tr><th>运行 ID</th><th>工序模板</th><th>状态</th><th>操作</th></tr></thead><tbody>${st.recent_runs
-        .slice(0, 10)
-        .map(
-          (r) => `<tr>
-            <td><code>${esc((r.id || "").slice(0, 14))}</code></td>
-            <td>${esc(r.workflowId || "-")}</td>
-            <td><span class="status-pill ${esc((r.status || "").toUpperCase())}">${esc(r.status || "-")}</span></td>
-            <td><button type="button" class="btn btn-sm" data-lf-retry="${esc(r.id)}">重试</button></td>
-          </tr>`
-        )
-        .join("")}</tbody></table>`
-    : `<div class="muted">暂无底层执行记录。</div>`;
+    const gtTone = gt.reachable ? "ok" : "muted";
+    const gtLabel = gt.reachable ? "在线" : "未启动";
+    const gtDetail = gt.reachable ? gt.url || "http://127.0.0.1:3000" : "本地文件交付模式可不启用 Gitea";
 
-  const giteaUrl = gt.url || "http://127.0.0.1:3000";
-  const giteaRepoUrl = gt.repo_url || "";
-  const giteaAdmin = gt.admin_user || "vernal-local";
-
-  el.innerHTML = `
-    <section class="vset-card">
-      <div class="vset-card-head">
-        <div>
-          <h3>底层执行引擎与代码托管服务</h3>
-          <p>查看执行底座与本机内置私有 Gitea 服务健康度，按需同步登录态或进入运维诊断</p>
+    el.innerHTML = `
+      <div class="vset-health-row">
+        <div class="vset-health-main">
+          <div class="vset-health-title">
+            <span class="vset-pool-dot ${lfTone}"></span>
+            <strong>Vernal 执行底座</strong>
+          </div>
+          <span class="vset-health-meta">${esc(lfDetail)}</span>
         </div>
-        <span class="vset-scope-badge">部署运维</span>
+        <div class="vset-health-right">
+          <span class="vset-state-pill ${lfTone}">${esc(lfLabel)}</span>
+          ${lf.reachable && !lf.authenticated ? `<button type="button" id="rt-auto-bind" class="btn btn-sm btn-primary">同步登录态</button>` : ""}
+        </div>
       </div>
 
-      <div class="vset-pool-grid">
-        <article class="vset-svc-card">
-          <div class="vset-pool-card-head">
-            <div class="vset-pool-title-wrap">
-              <span class="vset-pool-dot ${lf.reachable ? "ok" : "warn"}"></span>
-              <div>
-                <h4>Vernal 执行底座</h4>
-                <small class="vset-svc-url">${esc(lf.url || "-")}</small>
-              </div>
-            </div>
-            <span class="vset-state-pill ${lf.reachable ? "ok" : "warn"}">${lf.reachable ? "ONLINE" : "OFFLINE"}</span>
+      <div class="vset-health-row">
+        <div class="vset-health-main">
+          <div class="vset-health-title">
+            <span class="vset-pool-dot ${gtTone}"></span>
+            <strong>内置代码托管（Gitea）</strong>
           </div>
-          <p class="vset-caption">${lf.authenticated ? `已鉴权 · ${st.projects.length} 项目 · ${st.workflows.length} 工序 · 在线 Runner ${st.runners_online_count} 台` : lf.reachable ? "服务在线，待绑定登录态" : "离线（请在终端运行 ./vernal.sh 启动）"}</p>
-          <div class="vset-pool-card-foot">
-            <button type="button" id="rt-auto-bind" class="btn btn-primary btn-sm">同步当前登录凭据</button>
-          </div>
-        </article>
+          <span class="vset-health-meta">${esc(gtDetail)}</span>
+        </div>
+        <div class="vset-health-right">
+          <span class="vset-state-pill ${gtTone}">${esc(gtLabel)}</span>
+          ${gt.reachable && gt.repo_url ? `<a class="btn btn-sm" href="${esc(gt.repo_url)}" target="_blank" rel="noopener">仓库 ↗</a>` : ""}
+        </div>
+      </div>
 
-        <article class="vset-svc-card">
-          <div class="vset-pool-card-head">
-            <div class="vset-pool-title-wrap">
-              <span class="vset-pool-dot ${gt.reachable ? "ok" : "warn"}"></span>
-              <div>
-                <h4>内置私有 Gitea 仓库</h4>
-                <small class="vset-svc-url">${esc(giteaUrl)}</small>
-              </div>
-            </div>
-            <span class="vset-state-pill ${gt.reachable ? "ok" : "warn"}">${gt.reachable ? "ONLINE" : "OFFLINE"}</span>
+      <div class="vset-health-row">
+        <div class="vset-health-main">
+          <div class="vset-health-title">
+            <span class="vset-pool-dot ${runners > 0 ? "ok" : "muted"}"></span>
+            <strong>在线执行机</strong>
           </div>
-          <p class="vset-caption">${gt.reachable ? `管理员账号 <code>${esc(giteaAdmin)}</code>（点击下方按钮可直接复制密码并打开登录页，无需去终端查看）` : "离线（随 ./vernal.sh 自动拉起）"}</p>
-          <div class="vset-pool-card-foot">
-            <button type="button" id="btn-gitea-copy-login" class="btn btn-primary btn-sm">复制密码并打开 Gitea ↗</button>
-            <button type="button" id="btn-gitea-reveal" class="btn btn-sm">显示账号密码</button>
-            ${giteaRepoUrl ? `<a class="btn btn-sm" href="${esc(giteaRepoUrl)}" target="_blank" rel="noopener">打开当前项目仓库 ↗</a>` : ""}
-          </div>
-          <div id="gitea-creds-box" class="gitea-creds-box" hidden></div>
-        </article>
+          <span class="vset-health-meta">${runners > 0 ? `当前共有 ${runners} 台 Runner 在线接单` : "当前无远端 Runner 在线"}</span>
+        </div>
+        <div class="vset-health-right">
+          <span class="vset-state-pill ${runners > 0 ? "ok" : ""}">${runners} 台</span>
+        </div>
       </div>
 
       ${st.auth_error ? `<div class="launcher-error" role="alert">鉴权提示：${esc(st.auth_error)}</div>` : ""}
+    `;
 
-      <details class="vset-disclosure">
-        <summary class="vset-disclosure-summary">
-          <div>
-            <strong>高级连接参数</strong>
-            <small>管理员排查底座地址、默认项目、工序与仓库映射时使用</small>
-          </div>
-        </summary>
-        <div class="vset-disclosure-body">
-          <div class="vset-grid-2">
-            <label class="vset-field">
-              <span>执行底座模式</span>
-              <select id="rt-backend">
-                <option value="loopforge" ${st.runtime_backend === "loopforge" ? "selected" : ""}>loopforge（标准容器与多 Runner 底座）</option>
-                <option value="local" ${st.runtime_backend === "local" ? "selected" : ""}>local（本机离线 Worktree 调试）</option>
-              </select>
-            </label>
-            <label class="vset-field">
-              <span>底座服务地址</span>
-              <input id="rt-url" type="text" value="${esc(lf.url || "http://127.0.0.1:8090")}" />
-            </label>
-            <label class="vset-field">
-              <span>访问令牌 (afp_...)</span>
-              <input id="rt-token" type="password" placeholder="${lf.has_token ? "已安全存储于 0600 凭据文件（留空不变）" : "粘贴个人令牌"}" />
-            </label>
-            <label class="vset-field">
-              <span>关联项目标识</span>
-              <input id="rt-proj" type="text" value="${esc(lf.project_id || "")}" />
-            </label>
-            <label class="vset-field">
-              <span>默认工序标识</span>
-              <input id="rt-wf" type="text" value="${esc(lf.workflow_id || "")}" />
-            </label>
-            <label class="vset-field">
-              <span>关联仓库标识（可选）</span>
-              <input id="rt-repo" type="text" value="${esc(lf.repository_id || "")}" />
-            </label>
-          </div>
-          <div class="vset-subfoot">
-            <span class="vset-caption">服务令牌由部署级 ./vernal.sh --service-identity 维护</span>
-            <button type="button" id="btn-save-runtime" class="btn btn-primary btn-sm">保存连接配置</button>
-          </div>
-        </div>
-      </details>
-
-      <details class="vset-disclosure">
-        <summary class="vset-disclosure-summary">
-          <div>
-            <strong>底层工序模板与最近运行诊断</strong>
-            <small>${st.workflows.length} 套模板 · ${st.recent_runs.length} 条近期运行</small>
-          </div>
-        </summary>
-        <div class="vset-disclosure-body vset-stack">
-          <div>${sopsTable}</div>
-          <div>${runsHtml}</div>
-        </div>
-      </details>
-    </section>
-  `;
-
-  $("rt-auto-bind")?.addEventListener("click", async () => {
-    try {
-      const res = await api("/vernal-api/runtime/bind", { method: "POST" });
-      toast(`已同步当前账号 ${res.login} 凭据`);
-      await refreshRuntimePanel(onRefresh);
-      onRefresh?.();
-    } catch (err) {
-      toast(`绑定失败：${err.message}`);
-    }
-  });
-
-  async function fetchGiteaCreds() {
-    return await api("/vernal-api/runtime/gitea/credentials", { method: "POST" });
-  }
-
-  $("btn-gitea-copy-login")?.addEventListener("click", async (e) => {
-    const btn = e.currentTarget;
-    btn.disabled = true;
-    try {
-      const creds = await fetchGiteaCreds();
-      if (navigator.clipboard && window.isSecureContext) {
-        await navigator.clipboard.writeText(creds.password);
-        toast(`密码已复制（账号：${creds.username}），正在打开 Gitea 登录页`);
-      } else {
-        const box = $("gitea-creds-box");
-        if (box) {
-          box.hidden = false;
-          box.innerHTML = `<div>账号：<code>${esc(creds.username)}</code> · 密码：<code>${esc(creds.password)}</code></div>`;
-        }
-        toast(`请复制下方密码登录（账号：${creds.username}）`);
-      }
-      window.open(creds.login_url || giteaUrl, "_blank", "noopener");
-    } catch (err) {
-      toast(`读取 Gitea 凭据失败：${err.message}`);
-    } finally {
-      btn.disabled = false;
-    }
-  });
-
-  $("btn-gitea-reveal")?.addEventListener("click", async (e) => {
-    const box = $("gitea-creds-box");
-    const btn = e.currentTarget;
-    if (!box) return;
-    if (!box.hidden) {
-      box.hidden = true;
-      box.innerHTML = "";
-      btn.textContent = "显示账号密码";
-      return;
-    }
-    btn.disabled = true;
-    try {
-      const creds = await fetchGiteaCreds();
-      box.hidden = false;
-      box.innerHTML = `
-        <div class="gitea-cred-row">
-          <span>账号：<code>${esc(creds.username)}</code></span>
-          <button type="button" class="btn btn-xs" data-copy-txt="${esc(creds.username)}">复制账号</button>
-        </div>
-        <div class="gitea-cred-row">
-          <span>密码：<code class="gitea-pw-code">${esc(creds.password)}</code></span>
-          <button type="button" class="btn btn-xs" data-copy-txt="${esc(creds.password)}">复制密码</button>
-          <a class="btn btn-xs" href="${esc(creds.login_url || giteaUrl)}" target="_blank" rel="noopener">登录页 ↗</a>
-        </div>
-      `;
-      box.querySelectorAll("[data-copy-txt]").forEach((cb) => {
-        cb.addEventListener("click", async () => {
-          try {
-            await navigator.clipboard.writeText(cb.dataset.copyTxt);
-            toast("已复制到剪贴板");
-          } catch {
-            toast("浏览器不支持自动复制，请手动选中复制");
-          }
-        });
-      });
-      btn.textContent = "隐藏账号密码";
-    } catch (err) {
-      toast(`读取 Gitea 凭据失败：${err.message}`);
-    } finally {
-      btn.disabled = false;
-    }
-  });
-
-  $("btn-save-runtime")?.addEventListener("click", async () => {
-    const body = {
-      runtime_backend: $("rt-backend").value,
-      loopforge_url: $("rt-url").value,
-      loopforge_project_id: $("rt-proj").value,
-      loopforge_workflow_id: $("rt-wf").value,
-      loopforge_repository_id: $("rt-repo").value,
-    };
-    const tok = $("rt-token").value.trim();
-    if (tok) body.loopforge_token = tok;
-    try {
-      await api("/vernal-api/runtime/config", { method: "POST", body: JSON.stringify(body) });
-      toast("连接配置已保存");
-      await refreshRuntimePanel(onRefresh);
-      onRefresh();
-    } catch (err) {
-      toast(`保存失败：${err.message}`);
-    }
-  });
-
-  el.querySelectorAll("[data-lf-retry]").forEach((b) => {
-    b.addEventListener("click", async () => {
+    $("rt-auto-bind")?.addEventListener("click", async () => {
       try {
-        await api(`/vernal-api/runtime/runs/${encodeURIComponent(b.dataset.lfRetry)}/retry`, { method: "POST" });
-        toast("已触发重试");
-        refreshRuntimePanel(onRefresh);
+        const res = await api("/vernal-api/runtime/bind", { method: "POST" });
+        toast(`已同步当前账号 ${res.login} 凭据`);
+        await refreshRuntimePanel(onRefresh);
+        onRefresh?.();
       } catch (err) {
-        toast(`重试失败：${err.message}`);
+        toast(`同步失败：${err.message}`);
       }
     });
-  });
+  } catch (err) {
+    el.innerHTML = `<div class="vdd-empty-inline">状态检测暂不可用：${esc(err.message)}</div>`;
+  }
 }
